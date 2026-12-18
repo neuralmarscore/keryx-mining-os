@@ -270,7 +270,7 @@ def write_rig(cfg):
               miner_build="fork" if kind == "suprnova" else "official")
     if kind == "suprnova":
         st["miner_api"] = "http://127.0.0.1:4067/mmpos"
-    else:                          # official miner: its stats API (read by Node Sentinel 0.27.1 and newer)
+    else:                          # official miner: its stats API (read by Node Sentinel 0.29.1 and newer)
         st["miner_api"] = "http://127.0.0.1:4067/v1/miner/stats"
     if cfg.get("node_ws"):
         st["node_ws"] = cfg["node_ws"]
