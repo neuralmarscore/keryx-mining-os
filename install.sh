@@ -52,8 +52,8 @@ install -d -m 755 /opt/keryx /opt/keryx/bin /opt/keryx/miner /opt/keryx/sentinel
 install -d -m 755 -o keryx -g keryx /var/lib/keryx /var/lib/keryx/models /var/lib/keryx/logs /var/lib/keryx/sentinel
 install -m 644 "$SRC/bin/keryxos.py" "$SRC/bin/keryx-web-assets.json" "$SRC/bin/miner-profile.json" /opt/keryx/bin/
 [ -f "$SRC/bin/release-signing.pub" ] && install -m 644 "$SRC/bin/release-signing.pub" /opt/keryx/bin/
-for f in keryx-update keryx-setup keryx-miner-run; do install -m 755 "$SRC/bin/$f" /opt/keryx/bin/; done
-for f in keryx-update keryx-setup; do ln -sf "/opt/keryx/bin/$f" "/usr/local/bin/$f"; done
+for f in keryx-update keryx-setup keryx-miner-run keryx-control keryx-sentinel-run; do install -m 755 "$SRC/bin/$f" /opt/keryx/bin/; done
+for f in keryx-update keryx-setup keryx-control; do ln -sf "/opt/keryx/bin/$f" "/usr/local/bin/$f"; done
 install -m 644 "$SRC"/systemd/*.service "$SRC"/systemd/*.timer /etc/systemd/system/
 install -m 644 "$SRC/systemd/keryx-logrotate" /etc/logrotate.d/keryx
 touch /var/lib/keryx/logs/keryx-miner.log && chown keryx:keryx /var/lib/keryx/logs/keryx-miner.log
@@ -82,7 +82,7 @@ systemctl enable keryx-miner.service >/dev/null
 systemctl is-active --quiet keryx-miner || systemctl start keryx-miner || true
 
 IP=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.connect(("10.255.255.255",1));print(s.getsockname()[0])' 2>/dev/null || hostname -I | awk '{print $1}')
-URL="http://${IP}:8501"
+URL="http://${IP}:8501"; [ -f /opt/keryx/sentinel/app/sentinel/lan_https.py ] && URL="https://${IP}:8443"
 echo
 echo "${G}${B}Done!${R} Open Node Sentinel on your phone or any PC in your home network:"
 echo
@@ -93,4 +93,5 @@ echo "  First start downloads the AI model (several GB), shares follow after tha
 echo "  Miner log:        tail -f /var/lib/keryx/logs/keryx-miner.log"
 echo "  Status/updates:   keryx-update status   ·   sudo keryx-update install   ·   sudo keryx-update rollback"
 echo "  Change settings:  sudo keryx-setup && sudo systemctl restart keryx-miner"
-echo "  If you use a firewall (ufw), allow the dashboard:  sudo ufw allow from 192.168.0.0/16 to any port 8501"
+echo "  If you use a firewall (ufw), allow the dashboard:  sudo ufw allow from 192.168.0.0/16 to any port 8443"
+echo "  Farm control from Sentinel on your PC (port 4443): pairing code with  sudo keryx-control code"

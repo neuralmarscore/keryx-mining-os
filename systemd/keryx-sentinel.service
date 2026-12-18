@@ -14,7 +14,9 @@ ExecStartPre=+/bin/sh -c "id keryx-dash >/dev/null 2>&1 || /opt/keryx/bin/keryx-
 WorkingDirectory=/opt/keryx/sentinel/app
 Environment=KERYX_HOME=/var/lib/keryx/sentinel
 Environment=KERYX_MINER_LOG=/var/lib/keryx/logs/keryx-miner.log
-ExecStart=/opt/keryx/sentinel/venv/bin/python -m streamlit run app.py --server.headless true --server.port 8501 --server.address 0.0.0.0 --browser.gatherUsageStats false
+Environment=KERYX_HTTPS_PORT=8443
+# dashboard on the rig itself + Sentinel's HTTPS gateway on :8443 for phones and PCs (see bin/keryx-sentinel-run)
+ExecStart=/opt/keryx/bin/keryx-sentinel-run
 Restart=on-failure
 RestartSec=10
 Nice=10

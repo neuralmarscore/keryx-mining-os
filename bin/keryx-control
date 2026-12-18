@@ -1,0 +1,993 @@
+#!/usr/bin/env python3
+"""keryx-control: lets Node Sentinel on your PC steer this rig (miner start/stop/restart, reboot, power limit, clocks,
+fans) over an end-to-end encrypted, signed connection. Runs as root (clocks and fans need it), port 4443.
+
+How it is kept safe:
+  * TLS 1.3 straight from your PC to this rig, no server in between. The rig makes its own certificate on the first
+    start; Sentinel pins its fingerprint when you pair, so another device in the network cannot pose as this rig.
+  * Pairing needs the one-time pairing code from the rig's screen (or `sudo keryx-control code`), new every 10 minutes. Both sides prove they
+    know it and saw the same certificate (HMAC over the fingerprint), so a man in the middle is noticed.
+  * After pairing only the paired Sentinel's Ed25519 key is accepted. Every command is signed over this rig's
+    fingerprint, a counter that must always grow, the command and its arguments. There is no unsigned mode.
+  * Only a fixed list of commands exists, no shell. Every value is checked against what the card allows.
+  * New overclocks run on trial: unless they are confirmed within the trial time they are undone, also when the
+    miner stops or a card gets too hot. After a restart they come back only once the miner runs again.
+
+    keryx-control serve           the service (keryx-control.service)
+    keryx-control code            show the pairing code and this rig's fingerprint
+    keryx-control list            paired PCs
+    keryx-control unpair <name>   remove a paired PC ("all" removes every one)
+    keryx-control reset-oc        undo all overclocks now
+
+Watchdog (on by default, set in Sentinel): restarts a miner that hashed and then hangs at 0 H/s for 10 minutes
+(at most 3 times an hour), and reboots the rig when the driver loses a GPU for 5 minutes (at most once an hour).
+"""
+import base64
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import keryxos as k  # noqa: E402
+
+PORT = int(os.environ.get("KERYX_CONTROL_PORT", "4443"))
+CTL_ETC = k.ETC + "/control"                  # root only: TLS key, paired keys, pairing code
+CTL_VAR = k.VAR + "/control"                  # overclock state and command log
+CERT, KEY = CTL_ETC + "/tls.crt", CTL_ETC + "/tls.key"
+CONTROLLERS = CTL_ETC + "/controllers.json"
+PAIR_CODE = CTL_ETC + "/pair-code"
+OC_FILE = CTL_VAR + "/oc.json"
+LOG_FILE = CTL_VAR + "/log.jsonl"
+PROTO = "keryx-control-v1"
+MAX_LINE = 64 * 1024
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"   # no 0/O, 1/I/L: easy to read off a screen
+CODE_LEN = 10                                       # 31^10 ≈ 2^49: far beyond guessing
+MAX_PAIR_FAILS = 5
+CODE_LIFETIME = 600                                 # a pairing code is replaced after 10 minutes
+TRIAL_DEFAULT, TRIAL_MIN, TRIAL_MAX = 120, 30, 900
+HOT_C = int(os.environ.get("KERYX_CONTROL_HOT_C", "87"))   # a card at or above this during a trial undoes the trial
+FAN_MIN_DEFAULT = 30
+READ_OPS = {"status", "log"}
+WRITE_OPS = {"miner_start", "miner_stop", "miner_restart", "reboot", "oc_apply", "oc_confirm", "oc_reset", "unpair_me",
+             "watchdog_set"}
+WATCHDOG_FILE = CTL_VAR + "/watchdog.json"
+WD_DEFAULT = {"enabled": True, "stall_minutes": 10, "max_restarts_per_hour": 3, "reboot_on_gpu_lost": True}
+LOCK = threading.RLock()
+_pair_fails = 0
+_trial_timer = None
+
+
+# --------------------------------------------------------------------------- small helpers
+def now():
+    return time.time()
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def b64(b):
+    return base64.b64encode(b).decode()
+
+
+def unb64(s, n=None):
+    raw = base64.b64decode(str(s), validate=True)
+    if n is not None and len(raw) != n:
+        raise ValueError("wrong length")
+    return raw
+
+
+def canonical(fp, counter, op, args):
+    """The exact bytes a command signature covers. Sentinel builds the same string."""
+    return f"{PROTO}\n{fp}\n{int(counter)}\n{op}\n{json.dumps(args, sort_keys=True, separators=(',', ':'))}".encode()
+
+
+def pair_mac(code, label, fp, pub_b64):
+    return hmac.new(norm_code(code).encode(), f"{PROTO}|{label}|{fp}|{pub_b64}".encode(), hashlib.sha256).hexdigest()
+
+
+def norm_code(code):
+    return "".join(c for c in str(code).upper() if c.isalnum())
+
+
+def log_event(who, op, args, ok, detail=""):
+    os.makedirs(CTL_VAR, exist_ok=True)
+    entry = {"t": round(now()), "who": who, "op": op, "args": args, "ok": bool(ok), "detail": str(detail)[:300]}
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+    try:                                        # keep the last 500 entries
+        lines = read_text(LOG_FILE).splitlines()
+        if len(lines) > 600:
+            with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as f:
+                f.write("\n".join(lines[-500:]) + "\n")
+            os.replace(LOG_FILE + ".tmp", LOG_FILE)
+    except OSError:
+        pass
+
+
+def read_log(limit=100):
+    try:
+        lines = read_text(LOG_FILE).splitlines()[-int(limit):]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+# --------------------------------------------------------------------------- identity, pairing code, paired keys
+def ensure_identity():
+    os.makedirs(CTL_ETC, exist_ok=True)
+    os.chmod(CTL_ETC, 0o700)
+    os.makedirs(CTL_VAR, exist_ok=True)
+    os.chmod(CTL_VAR, 0o700)
+    if not (os.path.isfile(CERT) and os.path.isfile(KEY)):
+        name = socket.gethostname() or "keryx-rig"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1", "-sha384", "-nodes",
+                        "-days", "36500", "-subj", f"/CN={name}", "-keyout", KEY + ".new", "-out", CERT + ".new"],
+                       check=True, capture_output=True)
+        os.chmod(KEY + ".new", 0o600)
+        os.replace(KEY + ".new", KEY)
+        os.replace(CERT + ".new", CERT)
+        k.log("keryx-control: new rig certificate made")
+    if not os.path.isfile(PAIR_CODE):
+        new_code()
+
+
+def fingerprint():
+    pem = read_text(CERT)
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+def new_code():
+    code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+    with open(PAIR_CODE + ".new", "w") as f:
+        f.write(code)
+    os.chmod(PAIR_CODE + ".new", 0o600)
+    os.replace(PAIR_CODE + ".new", PAIR_CODE)
+    return code
+
+
+def pair_code():
+    """The current pairing code; a new one after CODE_LIFETIME, so a code seen by someone else soon stops working."""
+    try:
+        if now() - os.path.getmtime(PAIR_CODE) < CODE_LIFETIME:
+            return read_text(PAIR_CODE).strip()
+    except OSError:
+        pass
+    return new_code()
+
+
+def show_code(code=None):
+    c = code or pair_code()
+    return f"{c[:5]}-{c[5:]}"
+
+
+def controllers():
+    d = k.load_json(CONTROLLERS)
+    return d if isinstance(d.get("keys"), dict) else {"keys": {}}
+
+
+def save_controllers(d):
+    k.save_json(CONTROLLERS, d, mode=0o600)
+
+
+# --------------------------------------------------------------------------- GPUs: read with nvidia-smi, set with nvidia-smi / NVML
+QUERY = ("index,name,uuid,temperature.gpu,power.draw,power.limit,power.min_limit,power.max_limit,power.default_limit,"
+         "fan.speed,clocks.gr,clocks.mem,clocks.max.gr,clocks.max.mem,memory.used,memory.total,utilization.gpu")
+
+
+def _num(s):
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+class Nvidia:
+    """The real cards. Every setter raises RuntimeError with the driver's message when it fails."""
+
+    def _smi(self, *args, timeout=20):
+        p = subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError((p.stdout + p.stderr).strip().splitlines()[-1] if (p.stdout + p.stderr).strip() else "nvidia-smi failed")
+        return p.stdout
+
+    def read(self):
+        out = self._smi(f"--query-gpu={QUERY}", "--format=csv,noheader,nounits")
+        cards = []
+        for line in out.strip().splitlines():
+            p = [x.strip() for x in line.split(",")]
+            if len(p) < 17:
+                continue
+            cards.append({"index": int(p[0]), "name": p[1], "uuid": p[2], "temp": _num(p[3]), "power": _num(p[4]),
+                          "power_limit": _num(p[5]), "pl_min": _num(p[6]), "pl_max": _num(p[7]), "pl_default": _num(p[8]),
+                          "fan": _num(p[9]), "core": _num(p[10]), "mem": _num(p[11]), "core_max": _num(p[12]),
+                          "mem_max": _num(p[13]), "vram_used": _num(p[14]), "vram_total": _num(p[15]), "load": _num(p[16])})
+        for c in cards:
+            c["fan_min"], c["fan_max"], c["fans"] = self.fan_range(c["index"])
+        return cards
+
+    def set_power(self, i, watts):
+        self._smi("-i", str(i), "-pl", str(int(watts)))
+
+    def lock_core(self, i, mhz):
+        self._smi("-i", str(i), "-lgc", f"{int(mhz)},{int(mhz)}")
+
+    def reset_core(self, i):
+        self._smi("-i", str(i), "-rgc")
+
+    def lock_mem(self, i, mhz):
+        self._smi("-i", str(i), "-lmc", f"{int(mhz)},{int(mhz)}")
+
+    def reset_mem(self, i):
+        self._smi("-i", str(i), "-rmc")
+
+    # fans: NVML, no X server needed (driver 520+); loaded with ctypes so no extra package runs as root
+    def _nvml(self):
+        if getattr(self, "_lib", None) is None:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            if lib.nvmlInit_v2() != 0:
+                raise RuntimeError("NVML did not start")
+            self._lib = lib
+        return self._lib
+
+    def _handle(self, i):
+        h = ctypes.c_void_p()
+        if self._nvml().nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(i), ctypes.byref(h)) != 0:
+            raise RuntimeError(f"GPU {i} not found")
+        return h
+
+    def fan_range(self, i):
+        try:
+            lib, h = self._nvml(), self._handle(i)
+            n, lo, hi = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+            if lib.nvmlDeviceGetNumFans(h, ctypes.byref(n)) != 0:
+                return None, None, 0
+            if lib.nvmlDeviceGetMinMaxFanSpeed(h, ctypes.byref(lo), ctypes.byref(hi)) != 0:
+                return FAN_MIN_DEFAULT, 100, n.value
+            return max(int(lo.value), FAN_MIN_DEFAULT), min(int(hi.value), 100), n.value
+        except (OSError, RuntimeError, AttributeError):
+            return None, None, 0
+
+    def set_fan(self, i, pct):
+        lib, h = self._nvml(), self._handle(i)
+        n = ctypes.c_uint()
+        if lib.nvmlDeviceGetNumFans(h, ctypes.byref(n)) != 0 or n.value == 0:
+            raise RuntimeError(f"GPU {i} has no fan the driver can set")
+        for f in range(n.value):
+            r = lib.nvmlDeviceSetFanSpeed_v2(h, ctypes.c_uint(f), ctypes.c_uint(int(pct)))
+            if r != 0:
+                raise RuntimeError(f"GPU {i} fan {f}: driver refused ({r})")
+
+    def auto_fan(self, i):
+        lib, h = self._nvml(), self._handle(i)
+        n = ctypes.c_uint()
+        if lib.nvmlDeviceGetNumFans(h, ctypes.byref(n)) != 0:
+            return
+        for f in range(n.value):
+            lib.nvmlDeviceSetDefaultFanSpeed_v2(h, ctypes.c_uint(f))
+
+
+class FakeGpus:
+    """Tests only (KERYX_TEST_GPU_FILE): the cards live in a JSON file."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def _load(self):
+        return k.load_json(self.path, default={"cards": []})
+
+    def _save(self, d):
+        k.save_json(self.path, d)
+
+    def read(self):
+        d = self._load()
+        if d.get("broken"):
+            raise RuntimeError("GPU has fallen off the bus")
+        return [dict(c) for c in d["cards"]]
+
+    def _set(self, i, **kv):
+        d = self._load()
+        for c in d["cards"]:
+            if c["index"] == i:
+                c.update(kv)
+        d.setdefault("calls", []).append([i, kv])
+        self._save(d)
+
+    def set_power(self, i, watts):
+        self._set(i, power_limit=float(watts))
+
+    def lock_core(self, i, mhz):
+        self._set(i, core_lock=int(mhz))
+
+    def reset_core(self, i):
+        self._set(i, core_lock=None)
+
+    def lock_mem(self, i, mhz):
+        self._set(i, mem_lock=int(mhz))
+
+    def reset_mem(self, i):
+        self._set(i, mem_lock=None)
+
+    def set_fan(self, i, pct):
+        self._set(i, fan=float(pct), fan_set=int(pct))
+
+    def auto_fan(self, i):
+        self._set(i, fan_set=None)
+
+
+def gpu_backend():
+    f = os.environ.get("KERYX_TEST_GPU_FILE")
+    return FakeGpus(f) if f else Nvidia()
+
+
+GPU = gpu_backend()
+
+
+# --------------------------------------------------------------------------- overclock state
+# oc.json: {"confirmed": {idx: settings}, "trial": {"settings": {...}, "previous": {...}, "until": t, "by": name} or None}
+# settings per card: {"pl": watts, "core": MHz, "mem": MHz, "fan": percent}; a missing key = driver default.
+FIELDS = ("pl", "core", "mem", "fan")
+
+
+def oc_state():
+    d = k.load_json(OC_FILE)
+    d.setdefault("confirmed", {})
+    d.setdefault("trial", None)
+    return d
+
+
+def save_oc(d):
+    k.save_json(OC_FILE, d, mode=0o600)
+
+
+def validate(settings, cards):
+    """settings {idx(str): {pl, core, mem, fan}} -> cleaned copy. Raises ValueError for anything the card does not allow."""
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("no settings")
+    by_idx = {str(c["index"]): c for c in cards}
+    clean = {}
+    for idx, s in settings.items():
+        idx = str(idx)
+        if idx not in by_idx:
+            raise ValueError(f"GPU {idx} does not exist")
+        if not isinstance(s, dict) or set(s) - set(FIELDS):
+            raise ValueError(f"GPU {idx}: unknown setting")
+        c, out = by_idx[idx], {}
+        for key, val in s.items():
+            if val is None:
+                continue
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"GPU {idx} {key}: not a number")
+            val = int(round(val))
+            if key == "pl":
+                lo, hi = c.get("pl_min"), c.get("pl_max")
+                if lo is None or hi is None:
+                    raise ValueError(f"GPU {idx}: power limit cannot be changed on this card")
+                if not lo <= val <= hi:
+                    raise ValueError(f"GPU {idx} power limit {val} W is outside {lo:.0f}–{hi:.0f} W")
+            elif key in ("core", "mem"):
+                hi = c.get("core_max" if key == "core" else "mem_max")
+                lo = 300 if key == "core" else 400
+                if hi is None:
+                    raise ValueError(f"GPU {idx}: {key} clock cannot be locked on this card")
+                if not lo <= val <= hi:
+                    raise ValueError(f"GPU {idx} {key} clock {val} MHz is outside {lo}–{hi:.0f} MHz")
+            elif key == "fan":
+                lo, hi = c.get("fan_min"), c.get("fan_max")
+                if lo is None or hi is None:
+                    raise ValueError(f"GPU {idx}: fan cannot be set on this card")
+                if not lo <= val <= hi:
+                    raise ValueError(f"GPU {idx} fan {val} % is outside {lo}–{hi} %")
+            out[key] = val
+        clean[idx] = out
+    return clean
+
+
+def touched(*setting_sets):
+    """{idx: {fields}} that any of the given settings changed: only those are put back to the driver default."""
+    out = {}
+    for s in setting_sets:
+        for i, v in (s or {}).items():
+            out.setdefault(str(i), set()).update(v)
+    return out
+
+
+def apply_settings(full, cards, touch):
+    """Bring every card to `full` ({idx: settings}). A field that is not in `full` but was changed before (`touch`)
+    goes back to the driver default; a field nobody ever changed is left alone (old cards refuse some resets)."""
+    errors = []
+    for c in cards:
+        i, s = c["index"], full.get(str(c["index"]), {})
+        was = touch.get(str(i), set())
+        steps = (("pl", lambda: GPU.set_power(i, s["pl"]), lambda: GPU.set_power(i, c["pl_default"]) if c.get("pl_default") else None),
+                 ("core", lambda: GPU.lock_core(i, s["core"]), lambda: GPU.reset_core(i)),
+                 ("mem", lambda: GPU.lock_mem(i, s["mem"]), lambda: GPU.reset_mem(i)),
+                 ("fan", lambda: GPU.set_fan(i, s["fan"]), lambda: GPU.auto_fan(i)))
+        for name, set_fn, reset_fn in steps:
+            try:
+                if name in s:
+                    set_fn()
+                elif name in was:
+                    reset_fn()
+            except Exception as e:
+                errors.append(f"GPU {i} {name}: {e}")
+    return errors
+
+
+def merged(base, change):
+    out = {i: dict(s) for i, s in base.items()}
+    for i, s in change.items():
+        out[i] = dict(s)
+    return {i: s for i, s in out.items() if s}
+
+
+def start_trial(settings, seconds, who):
+    with LOCK:
+        cards = GPU.read()
+        clean = validate(settings, cards)
+        d = oc_state()
+        if d.get("trial"):                        # a new trial replaces an open one, measured from the same safe base
+            previous = d["trial"]["previous"]
+        else:
+            previous = d["confirmed"]
+        target = merged(previous, clean)
+        errors = apply_settings(target, cards, touched(previous, target, d.get("trial") and d["trial"]["settings"]))
+        seconds = max(TRIAL_MIN, min(TRIAL_MAX, int(seconds or TRIAL_DEFAULT)))
+        d["trial"] = {"settings": target, "previous": previous, "until": now() + seconds, "by": who, "started": now()}
+        save_oc(d)
+        _arm_trial(seconds)
+        return {"trial_until": d["trial"]["until"], "settings": target, "errors": errors}
+
+
+def _arm_trial(seconds):
+    global _trial_timer
+    if _trial_timer:
+        _trial_timer.cancel()
+    _trial_timer = threading.Timer(seconds, lambda: revert_trial("not confirmed in time"))
+    _trial_timer.daemon = True
+    _trial_timer.start()
+
+
+def confirm_trial():
+    global _trial_timer
+    with LOCK:
+        d = oc_state()
+        if not d.get("trial"):
+            raise ValueError("there is no overclock on trial")
+        d["confirmed"] = d["trial"]["settings"]
+        d["trial"] = None
+        save_oc(d)
+        if _trial_timer:
+            _trial_timer.cancel()
+            _trial_timer = None
+        return {"confirmed": d["confirmed"]}
+
+
+def revert_trial(reason):
+    global _trial_timer
+    with LOCK:
+        d = oc_state()
+        if not d.get("trial"):
+            return False
+        prev, d_old_trial = d["trial"]["previous"], d["trial"]
+        d["trial"] = None
+        save_oc(d)
+        try:
+            errors = apply_settings(prev, GPU.read(), touched(prev, d_old_trial["settings"]))
+        except Exception as e:
+            errors = [str(e)]
+        if _trial_timer:
+            _trial_timer.cancel()
+            _trial_timer = None
+        log_event("rig", "oc_revert", {}, True, reason + (f" ({'; '.join(errors)})" if errors else ""))
+        k.log(f"keryx-control: trial overclock undone: {reason}")
+        return True
+
+
+def reset_oc():
+    """Every card back to the driver defaults (power limit, clocks, fan). Also ends an open trial."""
+    global _trial_timer
+    with LOCK:
+        d = oc_state()
+        touch = touched(d["confirmed"], *((d["trial"]["settings"], d["trial"]["previous"]) if d.get("trial") else ()))
+        cards = GPU.read()
+        for c in cards:                            # power limit and core clock always: those are safe on every card
+            touch.setdefault(str(c["index"]), set()).update({"pl", "core"})
+        errors = apply_settings({}, cards, touch)
+        save_oc({"confirmed": {}, "trial": None})
+        if _trial_timer:
+            _trial_timer.cancel()
+            _trial_timer = None
+        return {"errors": errors}
+
+
+def watch_trial_once():
+    """One look at an open trial: undo it when a card is too hot, the driver fails or the miner stopped."""
+    d = oc_state()
+    if not d.get("trial"):
+        return None
+    if now() >= d["trial"]["until"]:
+        revert_trial("not confirmed in time")
+        return "timeout"
+    try:
+        cards = GPU.read()
+    except Exception as e:
+        revert_trial(f"GPU driver error: {e}")
+        return "driver"
+    hot = [c for c in cards if (c.get("temp") or 0) >= HOT_C]
+    if hot:
+        revert_trial(f"GPU {hot[0]['index']} reached {hot[0]['temp']:.0f} °C")
+        return "hot"
+    if now() - d["trial"].get("started", 0) > 20 and not k.systemctl("is-active", "--quiet", "keryx-miner"):
+        revert_trial("the miner stopped during the trial")
+        return "miner"
+    return "ok"
+
+
+def watcher():
+    while True:
+        try:
+            pair_code()                            # keeps the code on the rig's screen fresh
+            watch_trial_once()
+        except Exception as e:
+            k.log(f"keryx-control: trial watch error: {e}")
+        time.sleep(5)
+
+
+def restore_after_boot(wait_s=60, poll=5):
+    """Confirmed overclocks come back after a (re)start only once the miner has run for `wait_s` without a break.
+    A trial that was open when the rig went down is dropped: the safe settings are used."""
+    d = oc_state()
+    if d.get("trial"):
+        d["trial"] = None
+        save_oc(d)
+        log_event("rig", "oc_revert", {}, True, "the rig restarted during a trial")
+    if not d["confirmed"]:
+        return
+    since = None
+    while True:
+        if k.systemctl("is-active", "--quiet", "keryx-miner"):
+            since = since or now()
+            if now() - since >= wait_s:
+                break
+        else:
+            since = None
+        time.sleep(poll)
+    with LOCK:
+        d = oc_state()
+        if d.get("trial") or not d["confirmed"]:
+            return
+        try:
+            errors = apply_settings(d["confirmed"], GPU.read(), touched(d["confirmed"]))
+        except Exception as e:
+            errors = [str(e)]
+        log_event("rig", "oc_restore", {}, not errors, "; ".join(errors) or "overclock restored after start")
+
+
+# --------------------------------------------------------------------------- watchdog
+# The miner can hang without crashing (hashrate stays at 0, or its stats stop answering). systemd only restarts a
+# miner that exits, so the watchdog restarts one that has hashed since its start and then shows no hashrate for
+# `stall_minutes`. At most `max_restarts_per_hour` times, then it gives up and reports it. A card that falls off the bus
+# (the driver loses it) needs a reboot: at most one per hour and three per day.
+WD = {"hashed": False, "zero_since": None, "started": None, "gpus_seen": None, "gpu_lost_since": None}
+
+
+def wd_config():
+    d = k.load_json(WATCHDOG_FILE)
+    cfg = {**WD_DEFAULT, **(d.get("config") or {})}
+    return cfg, d
+
+
+def wd_save(cfg=None, d=None):
+    d = d if d is not None else k.load_json(WATCHDOG_FILE)
+    if cfg is not None:
+        d["config"] = cfg
+    d["events"] = (d.get("events") or [])[-30:]
+    k.save_json(WATCHDOG_FILE, d, mode=0o600)
+
+
+def wd_event(kind, detail):
+    _, d = wd_config()
+    ev = {"id": secrets.token_hex(6), "t": round(now()), "kind": kind, "detail": detail}
+    d.setdefault("events", []).append(ev)
+    wd_save(d=d)
+    log_event("watchdog", kind, {}, kind not in ("gave_up",), detail)
+    k.log(f"keryx-control watchdog: {kind}: {detail}")
+    return ev
+
+
+def validate_watchdog(args):
+    cfg, _ = wd_config()
+    for key in args:
+        if key not in WD_DEFAULT:
+            raise ValueError(f"unknown watchdog setting {key}")
+    if "enabled" in args:
+        cfg["enabled"] = bool(args["enabled"])
+    if "reboot_on_gpu_lost" in args:
+        cfg["reboot_on_gpu_lost"] = bool(args["reboot_on_gpu_lost"])
+    for key, lo, hi in (("stall_minutes", 3, 120), ("max_restarts_per_hour", 1, 10)):
+        if key in args:
+            v = args[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise ValueError(f"{key} must be between {lo} and {hi}")
+            cfg[key] = int(v)
+    return cfg
+
+
+def hashrate_of(stats):
+    """Total hashrate in H/s from the miner's stats (official or Suprnova/mmpOS format), None if unknown."""
+    if not isinstance(stats, dict):
+        return None
+    if isinstance(stats.get("total_hashrate_hs"), (int, float)):
+        return float(stats["total_hashrate_hs"])
+    if isinstance(stats.get("hash"), list):
+        try:
+            return sum(float(h or 0) for h in stats["hash"])
+        except (TypeError, ValueError):
+            return None
+    for key in ("hashrate", "total_hashrate", "hs"):
+        if isinstance(stats.get(key), (int, float)):
+            return float(stats[key])
+    return None
+
+
+def miner_started_at():
+    if os.environ.get("KERYX_TEST_NO_SYSTEMD") == "1":
+        return WD.get("test_started")
+    p = subprocess.run(["systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", "keryx-miner"],
+                       capture_output=True, text=True)
+    return p.stdout.strip() or None
+
+
+def _recent(events, kind, seconds):
+    return [e for e in events if e["kind"] == kind and now() - e["t"] < seconds]
+
+
+def watchdog_once(stats_fn=None):
+    """One look. Returns what it did: None, "restart", "gave_up", "reboot"."""
+    cfg, d = wd_config()
+    if not cfg["enabled"]:
+        WD.update(hashed=False, zero_since=None, gpu_lost_since=None)
+        return None
+    events = d.get("events") or []
+    active = k.systemctl("is-active", "--quiet", "keryx-miner")
+    started = miner_started_at() if active else None
+    if not active or started != WD["started"]:
+        WD.update(hashed=False, zero_since=None, started=started)
+    # a card lost by the driver: only a reboot helps
+    try:
+        n = len(GPU.read())
+    except Exception:
+        n = 0
+    if WD["gpus_seen"] is None or n > WD["gpus_seen"]:
+        WD["gpus_seen"] = n
+    if n < (WD["gpus_seen"] or 0):
+        WD["gpu_lost_since"] = WD["gpu_lost_since"] or now()
+        if now() - WD["gpu_lost_since"] >= 300 and cfg["reboot_on_gpu_lost"]:
+            if not _recent(events, "reboot", 3600) and len(_recent(events, "reboot", 86400)) < 3:
+                wd_event("reboot", f"the driver lost a GPU ({n} of {WD['gpus_seen']} cards answer) for 5 minutes")
+                WD["gpu_lost_since"] = None
+                threading.Timer(3, lambda: k.systemctl("reboot")).start()
+                return "reboot"
+    else:
+        WD["gpu_lost_since"] = None
+    if not active:
+        return None
+    hr = hashrate_of((stats_fn or miner_stats)())
+    if hr and hr > 0:
+        WD.update(hashed=True, zero_since=None)
+        return None
+    if not WD["hashed"]:                          # still starting / loading its AI model: not a hang
+        return None
+    WD["zero_since"] = WD["zero_since"] or now()
+    if now() - WD["zero_since"] < cfg["stall_minutes"] * 60:
+        return None
+    what = "no hashrate" if hr is not None else "its stats stopped answering"
+    if len(_recent(events, "restart", 3600)) >= cfg["max_restarts_per_hour"]:
+        if not _recent(events, "gave_up", 3600):
+            wd_event("gave_up", f"miner still hangs ({what}) after {cfg['max_restarts_per_hour']} restarts this hour, not restarting again")
+            return "gave_up"
+        return None
+    k.systemctl("restart", "keryx-miner")
+    WD.update(hashed=False, zero_since=None, started=None)
+    wd_event("restart", f"miner restarted: {what} for {cfg['stall_minutes']} minutes")
+    return "restart"
+
+
+def watchdog_loop():
+    time.sleep(60)
+    while True:
+        try:
+            watchdog_once()
+        except Exception as e:
+            k.log(f"keryx-control: watchdog error: {e}")
+        time.sleep(30)
+
+
+# --------------------------------------------------------------------------- status
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def miner_stats():
+    try:
+        api = k.miner_profile()[1].get("api") or "http://127.0.0.1:4067/stats"
+        with _LOCAL.open(api, timeout=3) as r:
+            return json.loads(r.read().decode())
+    except Exception:
+        return None
+
+
+def status():
+    st = k.state()
+    rig = k.rig()
+    try:
+        cards, gerr = GPU.read(), ""
+    except Exception as e:
+        cards, gerr = [], str(e)
+    d = oc_state()
+    return {"rig": rig.get("worker") or socket.gethostname(), "os_version": st.get("os_version"),
+            "miner": {"kind": st.get("miner_kind"), "version": st.get("miner_version"),
+                      "active": k.systemctl("is-active", "--quiet", "keryx-miner")},
+            "stats": miner_stats(), "gpus": cards, "gpu_error": gerr, "uptime": _uptime(),
+            "oc": {"confirmed": d["confirmed"], "trial": d["trial"]}, "time": now(),
+            "watchdog": {"config": wd_config()[0], "events": (wd_config()[1].get("events") or [])[-10:]},
+            "last_revert": next(({"t": e["t"], "detail": e["detail"]} for e in reversed(read_log(30)) if e["op"] == "oc_revert"), None)}
+
+
+def _uptime():
+    try:
+        return float(read_text("/proc/uptime").split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+# --------------------------------------------------------------------------- requests
+def verify_ed25519(pub_raw, msg, sig):
+    """Ed25519 check with the openssl command line (like the OS update check): no extra Python package as root."""
+    spki = bytes.fromhex("302a300506032b6570032100") + pub_raw
+    pem = "-----BEGIN PUBLIC KEY-----\n" + b64(spki) + "\n-----END PUBLIC KEY-----\n"
+    with tempfile.TemporaryDirectory(prefix="kc-", dir=CTL_VAR) as t:
+        paths = {"k": os.path.join(t, "k.pem"), "m": os.path.join(t, "m"), "s": os.path.join(t, "s")}
+        for key, data in (("k", pem.encode()), ("m", msg), ("s", sig)):
+            with open(paths[key], "wb") as f:
+                f.write(data)
+        p = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", paths["k"], "-rawin", "-in", paths["m"],
+                            "-sigfile", paths["s"]], capture_output=True, text=True)
+    return p.returncode == 0 and "Signature Verified Successfully" in p.stdout
+
+
+def handle_pair(req, fp):
+    global _pair_fails
+    with LOCK:
+        if _pair_fails >= MAX_PAIR_FAILS:
+            new_code()
+            _pair_fails = 0
+            time.sleep(2)
+            return {"ok": False, "error": "too many wrong codes: a new pairing code is on the rig's screen"}
+        pub = str(req.get("pub", ""))
+        name = "".join(ch for ch in str(req.get("name", "PC"))[:40] if ch.isprintable()).strip() or "PC"
+        try:
+            unb64(pub, 32)
+        except Exception:
+            return {"ok": False, "error": "bad key"}
+        code = pair_code()
+        if not hmac.compare_digest(pair_mac(code, "pc", fp, pub), str(req.get("mac", ""))):
+            _pair_fails += 1
+            time.sleep(1)
+            log_event(name, "pair", {}, False, "wrong pairing code or certificate")
+            return {"ok": False, "error": "wrong pairing code (or someone is between you and the rig)"}
+        d = controllers()
+        d["keys"][pub] = {"name": name, "paired": round(now()), "counter": 0}
+        save_controllers(d)
+        new_code()                                 # one code, one pairing
+        _pair_fails = 0
+        log_event(name, "pair", {}, True, "paired")
+        return {"ok": True, "rig": k.rig().get("worker") or socket.gethostname(), "fp": fp,
+                "mac": pair_mac(code, "rig", fp, pub)}
+
+
+def handle(req, fp):
+    """One request -> one answer (dict). Never raises."""
+    if not isinstance(req, dict) or req.get("v") != 1:
+        return {"ok": False, "error": "unknown protocol"}
+    op = req.get("op")
+    if op == "hello":
+        return {"ok": True, "proto": PROTO, "fp": fp, "rig": k.rig().get("worker") or socket.gethostname()}
+    if op == "pair":
+        return handle_pair(req, fp)
+    if op not in READ_OPS | WRITE_OPS:
+        return {"ok": False, "error": "unknown command"}
+    args = req.get("args") or {}
+    pub = str(req.get("key", ""))
+    try:
+        counter = int(req.get("n"))
+        sig = unb64(req.get("sig", ""), 64)
+        pub_raw = unb64(pub, 32)
+    except Exception:
+        return {"ok": False, "error": "unsigned or malformed request"}
+    if not isinstance(args, dict):
+        return {"ok": False, "error": "bad arguments"}
+    ctl = controllers()["keys"].get(pub)
+    if not ctl:
+        return {"ok": False, "error": "this PC is not paired with the rig", "unpaired": True}
+    if not verify_ed25519(pub_raw, canonical(fp, counter, op, args), sig):
+        log_event(ctl["name"], op, args, False, "bad signature")
+        return {"ok": False, "error": "bad signature"}
+    who = ctl["name"]
+    if op in WRITE_OPS:
+        with LOCK:
+            d = controllers()
+            c = d["keys"].get(pub)
+            if not c:
+                return {"ok": False, "error": "this PC is not paired with the rig", "unpaired": True}
+            if counter <= int(c.get("counter", 0)):
+                log_event(who, op, args, False, "replayed or old command")
+                return {"ok": False, "error": "old command (replay) refused"}
+            c["counter"] = counter
+            c["last_used"] = round(now())
+            save_controllers(d)
+    try:
+        result = run(op, args, who, pub)
+    except ValueError as e:
+        log_event(who, op, args, False, e)
+        return {"ok": False, "error": str(e)}
+    except Exception as e:
+        log_event(who, op, args, False, e)
+        return {"ok": False, "error": f"failed: {e}"}
+    if op in WRITE_OPS:
+        log_event(who, op, args, True, "; ".join(result.get("errors", [])) if isinstance(result, dict) else "")
+    return {"ok": True, "result": result}
+
+
+def run(op, args, who, pub):
+    if op == "status":
+        return status()
+    if op == "log":
+        return read_log(min(int(args.get("limit", 100)), 500))
+    if op in ("miner_start", "miner_stop", "miner_restart"):
+        action = op.split("_")[1]
+        if not k.systemctl(action, "keryx-miner"):
+            raise RuntimeError(f"systemctl {action} keryx-miner failed")
+        return {}
+    if op == "reboot":
+        threading.Timer(2, lambda: k.systemctl("reboot")).start()
+        return {"rebooting": True}
+    if op == "oc_apply":
+        return start_trial(args.get("gpus"), args.get("trial_seconds", TRIAL_DEFAULT), who)
+    if op == "oc_confirm":
+        return confirm_trial()
+    if op == "oc_reset":
+        return reset_oc()
+    if op == "watchdog_set":
+        cfg = validate_watchdog(args)
+        wd_save(cfg=cfg)
+        return {"config": cfg}
+    if op == "unpair_me":
+        with LOCK:
+            d = controllers()
+            d["keys"].pop(pub, None)
+            save_controllers(d)
+        return {}
+    raise ValueError("unknown command")
+
+
+# --------------------------------------------------------------------------- TLS server
+def server_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(CERT, KEY)
+    return ctx
+
+
+def read_line(conn):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = conn.recv(8192)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > MAX_LINE:
+            raise ValueError("request too large")
+    return buf.split(b"\n", 1)[0]
+
+
+def serve_conn(conn, fp):
+    try:
+        conn.settimeout(20)
+        raw = read_line(conn)
+        try:
+            req = json.loads(raw.decode())
+        except ValueError:
+            req = None
+        ans = handle(req, fp)
+        conn.sendall((json.dumps(ans) + "\n").encode())
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def serve(host="0.0.0.0", port=PORT, ready=None):
+    ensure_identity()
+    fp = fingerprint()
+    ctx = server_context()
+    sock = socket.create_server((host, port), reuse_port=False)
+    k.log(f"keryx-control listening on {host}:{sock.getsockname()[1]} (TLS 1.3), fingerprint {fp[:16]}…")
+    if ready is not None:
+        ready.append(sock.getsockname()[1])
+    while True:
+        try:
+            raw, _ = sock.accept()
+        except OSError:
+            continue
+
+        def one(raw=raw):
+            try:
+                conn = ctx.wrap_socket(raw, server_side=True)
+            except (ssl.SSLError, OSError):
+                raw.close()
+                return
+            serve_conn(conn, fp)
+        threading.Thread(target=one, daemon=True).start()
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "serve"
+    if os.geteuid() != 0 and not k.ROOT:
+        print("please run with sudo")
+        return 1
+    if cmd == "serve":
+        ensure_identity()
+        threading.Thread(target=watcher, daemon=True).start()
+        threading.Thread(target=restore_after_boot, daemon=True).start()
+        threading.Thread(target=watchdog_loop, daemon=True).start()
+        serve()
+        return 0
+    ensure_identity()
+    if cmd == "code":
+        print(f"Pairing code: {show_code()}")
+        print(f"Address:      {k.lan_ip()}:{PORT}")
+        print(f"Fingerprint:  {fingerprint()}")
+        return 0
+    if cmd == "list":
+        for pub, c in controllers()["keys"].items():
+            print(f"{c['name']:<30} paired {time.strftime('%Y-%m-%d %H:%M', time.localtime(c['paired']))}  key {pub[:12]}…")
+        return 0
+    if cmd == "unpair" and len(argv) > 2:
+        d = controllers()
+        gone = [p for p, c in d["keys"].items() if argv[2] == "all" or c["name"] == argv[2] or p.startswith(argv[2])]
+        for p in gone:
+            d["keys"].pop(p)
+        save_controllers(d)
+        print(f"removed {len(gone)} paired PC(s)")
+        return 0
+    if cmd == "reset-oc":
+        print(json.dumps(reset_oc()))
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

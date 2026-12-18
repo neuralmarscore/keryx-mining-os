@@ -1,0 +1,16 @@
+[Unit]
+Description=Keryx Mining OS farm control for Node Sentinel (TLS, signed commands, port 4443)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# root: power limit, clocks and fans need it. Only the system Python and the signed OS tools, never Sentinel's venv.
+ExecStart=/usr/bin/python3 /opt/keryx/bin/keryx-control serve
+Restart=always
+RestartSec=5
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

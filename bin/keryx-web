@@ -2,7 +2,7 @@
 """keryx-web: the first-start setup in the browser (port 80), in the Sentinel look.
 
 Before the rig is set up it serves the setup wizard, protected by a 6-digit setup code that is shown on the rig's
-screen and baked into its QR code. Once the rig is set up it only forwards http://<rig>/ to Node Sentinel (:8501)."""
+screen and baked into its QR code. Once the rig is set up it only forwards http://<rig>/ to Node Sentinel (https on :8443, or :8501 before Sentinel 0.28)."""
 import html
 import json
 import os
@@ -179,7 +179,7 @@ class H(BaseHTTPRequestHandler):
 
     def _to_sentinel(self):
         host = (self.headers.get("Host") or "").split(":")[0] or k.lan_ip()
-        self._send("", 302, headers=[("Location", f"http://{host}:8501/")])
+        self._send("", 302, headers=[("Location", k.sentinel_url(host) + "/")])
 
     def log_message(self, *a):
         pass

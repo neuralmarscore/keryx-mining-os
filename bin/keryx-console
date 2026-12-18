@@ -47,6 +47,15 @@ def hashrate():
     return None
 
 
+def pairing_code():
+    """Shown so Sentinel on your PC can be paired for farm control (keryx-control makes and renews the code)."""
+    try:
+        c = open(k.ETC + "/control/pair-code").read().strip()
+        return f"{c[:5]}-{c[5:]}" if len(c) == 10 else "-"
+    except OSError:
+        return "-"
+
+
 def ok(flag):
     return f"{G}●{R}" if flag else f"{P}●{R}"
 
@@ -73,12 +82,13 @@ def screen():
         miner = active("keryx-miner")
         hr = hashrate() if miner else None
         out.append(f"  {ok(miner)} Miner     {st.get('miner_kind', '')} {st.get('miner_version', '-')}  " + (f"{hr}" if hr is not None else ("starting / loading AI model" if miner else "stopped")))
-        out.append(f"  {ok(active('keryx-sentinel'))} Sentinel  {G}{B}http://{ip}:8501{R}")
+        out.append(f"  {ok(active('keryx-sentinel'))} Sentinel  {G}{B}{k.sentinel_url(ip)}{R}")
+        out.append(f"  {ok(active('keryx-control'))} Control   {ip}:4443  pairing code {G}{B}{pairing_code()}{R}  {D}(new every 10 min){R}")
         up = k.load_json(k.UPDATE_FILE)
         if up.get("last_error"):
             out.append(f"  {P}!{R} {up['last_error']}")
         out += ["", f"  {D}rig {rig.get('worker', '')} · {rig.get('mode', '')} · auto-update {'on' if rig.get('auto_update') else 'off'}{R}",
-                "", qr(f"http://{ip}:8501")]
+                "", qr(k.sentinel_url(ip))]
     out.append(f"  {D}maintenance login: Ctrl+Alt+F2 · {time.strftime('%H:%M')}{R}")
     return "\n".join(out)
 

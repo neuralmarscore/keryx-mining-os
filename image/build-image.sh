@@ -140,6 +140,7 @@ cp "$REPO/systemd/"*.service "$REPO/systemd/"*.timer "$MNT/etc/systemd/system/"
 cp "$REPO/systemd/keryx-logrotate" "$MNT/etc/logrotate.d/keryx"
 ln -sf /opt/keryx/bin/keryx-update "$MNT/usr/local/bin/keryx-update"
 ln -sf /opt/keryx/bin/keryx-setup "$MNT/usr/local/bin/keryx-setup"
+ln -sf /opt/keryx/bin/keryx-control "$MNT/usr/local/bin/keryx-control"
 # Node Sentinel: its latest release (or KERYX_SENTINEL_TAG / a local KERYX_SENTINEL_DIR), in its own Python environment
 mkdir -p "$MNT/opt/keryx/sentinel/app"
 if [ -n "${KERYX_SENTINEL_DIR:-}" ]; then
@@ -167,7 +168,7 @@ touch "$MNT/var/lib/keryx/logs/keryx-miner.log"
 chroot "$MNT" chown -R keryx:keryx /var/lib/keryx
 chroot "$MNT" /opt/keryx/bin/keryx-update migrate >/dev/null 2>&1 || echo "   ! migrate step failed"
 chroot "$MNT" systemctl mask getty@tty1.service autovt@tty1.service >/dev/null 2>&1
-chroot "$MNT" /bin/bash -c 'systemctl enable keryx-firstboot keryx-console keryx-web keryx-sentinel keryx-miner keryx-update.timer systemd-networkd systemd-resolved >/dev/null 2>&1'
+chroot "$MNT" /bin/bash -c 'systemctl enable keryx-firstboot keryx-console keryx-web keryx-control keryx-sentinel keryx-miner keryx-update.timer systemd-networkd systemd-resolved >/dev/null 2>&1'
 ln -sf ../run/systemd/resolve/stub-resolv.conf "$MNT/etc/resolv.conf"
 
 echo "==> boot loader"

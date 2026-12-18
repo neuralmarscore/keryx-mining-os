@@ -249,6 +249,14 @@ def verify_signature(path, sig_path, key=None):
     return p.returncode == 0 and "Signature Verified Successfully" in p.stdout
 
 
+def sentinel_url(host=None):
+    """Where phones and PCs open Sentinel: HTTPS on :8443 when this Sentinel has its gateway (0.28.0+), else :8501."""
+    host = host or lan_ip()
+    if os.path.isfile(SENTINEL_DIR + "/app/sentinel/lan_https.py"):
+        return f"https://{host}:8443"
+    return f"http://{host}:8501"
+
+
 def lan_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:

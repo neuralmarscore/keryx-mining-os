@@ -1,0 +1,13 @@
+#!/bin/sh
+# Started by keryx-sentinel.service as the Sentinel user (never root).
+# Sentinel 0.28.0+ has its own HTTPS gateway: the dashboard then only listens on the rig itself and phones/PCs reach it
+# encrypted on https://<rig>:8443. Older Sentinel versions keep the plain http://<rig>:8501 as before.
+APP=/opt/keryx/sentinel/app
+PY=/opt/keryx/sentinel/venv/bin/python
+cd "$APP" || exit 1
+ADDR=0.0.0.0
+if [ -f "$APP/sentinel/lan_https.py" ]; then
+  ADDR=127.0.0.1
+  ( while true; do "$PY" -m sentinel.lan_https; sleep 10; done ) &
+fi
+exec "$PY" -m streamlit run app.py --server.headless true --server.port 8501 --server.address "$ADDR" --browser.gatherUsageStats false

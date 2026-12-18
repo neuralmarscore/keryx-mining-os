@@ -408,6 +408,12 @@ def migrate():
     os.makedirs(k.LOGS, exist_ok=True)
     os.chmod(k.LOGS, 0o755)
     sh("systemctl", "daemon-reload")
+    if os.path.isfile(k.ROOT + "/etc/systemd/system/keryx-control.service"):
+        # farm control (0.3.0): on for every rig; it only accepts PCs paired with the code from the rig's screen
+        sh("systemctl", "enable", "--now", "keryx-control")
+        link = k.ROOT + "/usr/local/bin/keryx-control"
+        if not os.path.lexists(link) and os.path.isdir(os.path.dirname(link)):
+            os.symlink(k.OPT + "/bin/keryx-control", link)
     if sh("systemctl", "is-active", "--quiet", "keryx-sentinel"):
         sh("systemctl", "restart", "keryx-sentinel")
     k.log("rig layout up to date")

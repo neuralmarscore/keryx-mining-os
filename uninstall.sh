@@ -2,8 +2,8 @@
 # Removes Keryx Mining OS stage 1 again. The NVIDIA driver and the downloaded AI models are kept unless you add --all.
 set -u
 [ "$(id -u)" = 0 ] || { echo "Please run with sudo:  sudo bash uninstall.sh"; exit 1; }
-systemctl disable --now keryx-miner.service keryx-sentinel.service keryx-update.timer 2>/dev/null
-rm -f /etc/systemd/system/keryx-{miner,sentinel,update}.service /etc/systemd/system/keryx-update.timer /etc/logrotate.d/keryx
+systemctl disable --now keryx-miner.service keryx-sentinel.service keryx-control.service keryx-update.timer 2>/dev/null
+rm -f /etc/systemd/system/keryx-{miner,sentinel,update,control}.service /etc/systemd/system/keryx-update.timer /etc/logrotate.d/keryx
 rm -f /usr/local/bin/keryx-update /usr/local/bin/keryx-setup
 systemctl daemon-reload
 rm -rf /opt/keryx /etc/keryx
