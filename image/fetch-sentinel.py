@@ -15,7 +15,11 @@ import urllib.request
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "keryx-image-build"})
+    headers = {"User-Agent": "keryx-image-build"}
+    if url.startswith("https://api.github.com/") and os.environ.get("GITHUB_TOKEN"):
+        # GitHub's runners share IP addresses, so unauthenticated API calls often hit the rate limit
+        headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=300) as r:
         return r.read()
 
