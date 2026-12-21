@@ -260,7 +260,7 @@ def wizard(f, err=""):
                                             f'<div class="panel cut">{ic(i, 44)}<b>{t}</b>{d}{extra}</div></label>')
         body = f'<div class="opts">' + opt("pool", "bolt", "POOL · NO NODE", "The miner talks directly to the pool. Easiest.",
                                            pool_picker(f, prof)) \
-            + opt("solo-net", "ram", "NODE IN MY NETWORK", "Solo mining with a node that already runs at home, e.g. on a mini PC.",
+            + opt("solo-net", "ram", "NODE IN MY NETWORK", f"Solo mining with a node that already runs at home, e.g. on a mini PC. It must be keryxd v{k.MIN_NODE} or newer.",
                   f'<label>NODE IP ADDRESS</label><input type="text" name="node_host" value="{e("node_host")}" placeholder="192.168.1.20">') \
             + opt("solo-local", "cube", "NODE ON THIS RIG", "Solo with a keryxd that runs on this machine. "
                   + ("<b class=neon>Found one running.</b>" if local else "Not found right now.")) + "</div>"
@@ -269,9 +269,7 @@ def wizard(f, err=""):
         rows = "".join(f'<div class="row">{ic("chip", 28)}<span style="flex:1"><b>GPU {i} · {html.escape(n)}</b>'
                        f'<br><span class="mut">compute {c} · driver {d}</span></span><span class="neon">✓</span></div>'
                        for i, (n, c, d) in enumerate(gp)) or '<p class="err">No NVIDIA GPU found yet. If the driver is still being installed, wait for the reboot and reload this page.</p>'
-        tiers = [("auto", "auto: biggest model each GPU can hold (recommended)"), ("very-light", "very-light (8 GB VRAM)"),
-                 ("light", "light (12 GB)"), ("default", "default (16 GB)"), ("high", "high (24 GB)"), ("very-high", "very-high (32 GB)")]
-        sel = "".join(f'<option value="{v}" {"selected" if f.get("tier", "auto") == v else ""}>{t}</option>' for v, t in tiers)
+        sel = "".join(f'<option value="{v}" {"selected" if f.get("tier", "auto") == v else ""}>{t}</option>' for v, t in k.TIERS)
         allm = k.profile()
         cur = f.get("miner") or allm.get("default_miner")
         msel = "".join(f'<option value="{v}" {"selected" if cur == v else ""}>{html.escape(m.get("name", v))}'
@@ -283,7 +281,7 @@ def wizard(f, err=""):
         body = f"""<div class="panel cut"><div class="ttl">// GPUS</div>{rows}<label>MINER</label><select name="miner">{msel}</select>
 <label>AI MODEL TIER</label><select name="tier">{sel}</select></div>
 <div class="panel cut"><div class="ttl">// STORAGE FOR AI MODELS</div>
-<p class="mut">AI models need 7 to 30 GB each. A spare SSD is faster and saves your USB stick.</p><select name="disk">{dsel}</select>
+<p class="mut">AI models need about 7 to 40 GB each, up to 140 GB for the biggest tier. Around the First Contact upgrade two models can be stored per tier. A spare SSD is faster and saves your USB stick.</p><select name="disk">{dsel}</select>
 <label class="opt" style="margin-top:12px"><input type="checkbox" name="erase_ok" value="1" {"checked" if f.get("erase_ok") else ""}>
  I understand the selected disk will be completely erased.</label>
 <label>AUTOMATIC UPDATES</label><select name="auto_update"><option value="1">On, with rollback (recommended)</option>
@@ -354,8 +352,7 @@ def build_cfg(f):
     worker = f.get("worker", "").strip() or socket.gethostname()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", worker):
         return None, None, "Rig name: letters, numbers, - and _ only (max 32)."
-    cfg = {"wallet": w, "worker": worker, "tier": f.get("tier") if f.get("tier") in
-           ("auto", "very-light", "light", "default", "high", "very-high") else "auto",
+    cfg = {"wallet": w, "worker": worker, "tier": f.get("tier") if f.get("tier") in dict(k.TIERS) else "auto",
            "extra_args": "", "auto_update": f.get("auto_update", "1") == "1"}
     miners = k.profile().get("miners", {})
     cfg["miner"] = f.get("miner") if f.get("miner") in miners else k.profile().get("default_miner")

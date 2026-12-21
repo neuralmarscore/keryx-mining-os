@@ -40,6 +40,7 @@ stick of 16 GB or more, a phone or PC in the same network, and your public `kery
 
 - [ ] 5.1 The official miner is downloaded and verified, the install log ends with "RIG READY".
 - [ ] 5.2 The first start downloads the AI model (several GB). Hashrate then shows on the rig screen and in Sentinel.
+- [ ] 5.2a After the First Contact upgrade (DAA 189,350,000): `keryx-update status` shows a miner newer than 0.6.4 (official) or 0.18.5 (Suprnova), and shares are still accepted.
 - [ ] 5.3 The stats API answers: `curl -s http://127.0.0.1:4067/v1/miner/stats` shows JSON.
 - [ ] 5.4 Shares/blocks arrive at the pool (pool website, your address) within an hour.
 - [ ] 5.5 Pull the network cable for a minute: the miner reconnects by itself.

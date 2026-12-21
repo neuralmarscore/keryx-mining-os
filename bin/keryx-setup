@@ -130,15 +130,12 @@ def main():
             print(f"  {G}✓{R} node found at {ip}:22110")
         else:
             print(f"  ! no answer from {ip}:22110 right now (is the node running and reachable?)")
+        print(f"  Note: the node must be keryxd v{k.MIN_NODE} or newer (First Contact upgrade), older nodes are disconnected.")
         cfg.update(mode="solo", node_host=ip, server=f"grpc://{ip}:22110", node_ws=f"ws://{ip}:24110")
 
     # 4 tier and extras
     print(f"\n{B}AI model tier{R}")
-    cfg["tier"] = choose("Which model size?", [
-        ("auto", "auto: each GPU gets the biggest model it can hold (recommended)"),
-        ("very-light", "very-light (needs 8 GB VRAM)"), ("light", "light (12 GB)"),
-        ("default", "default (16 GB)"), ("high", "high (24 GB)"), ("very-high", "very-high (32 GB)"),
-    ], 1)
+    cfg["tier"] = choose("Which model size?", k.TIERS, 1)
     cfg["extra_args"] = ask("Extra miner arguments (optional)", old.get("extra_args", ""))
     cfg["auto_update"] = ask("Install miner updates automatically? (y/n)", "y" if old.get("auto_update", True) else "n",
                              lambda v: v.lower() in ("y", "n", "yes", "no")).lower().startswith("y")

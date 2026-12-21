@@ -106,6 +106,19 @@ def rig():
     return load_json(RIG_FILE)
 
 
+# AI tiers of the setup: (name, text). VRAM classes of the First Contact upgrade (keryx-node v1.7.0, DAA 189,350,000,
+# about 2026-12-26 14:00 UTC). In miners made before it ultra, very-ultra and max stand for 80, 96 and 141 GB cards
+# and very-max does not exist.
+TIERS = [
+    ("auto", "auto: biggest model each GPU can hold (recommended)"),
+    ("very-light", "very-light (8 GB VRAM)"), ("light", "light (12 GB)"), ("default", "default (16 GB)"),
+    ("high", "high (24 GB)"), ("very-high", "very-high (32 GB)"),
+    ("ultra", "ultra (48 GB, First Contact miner)"), ("very-ultra", "very-ultra (80 GB, First Contact miner)"),
+    ("max", "max (96 GB, First Contact miner)"), ("very-max", "very-max (141 GB, First Contact miner)"),
+]
+MIN_NODE = "1.7.0"   # older nodes are disconnected once First Contact is active
+
+
 def state():
     return load_json(STATE_FILE)
 

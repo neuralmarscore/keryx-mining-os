@@ -1,5 +1,5 @@
 {
-  "profile_version": 3,
+  "profile_version": 4,
   "_comment": "Everything the rig needs to know about the miners. This file only reaches rigs inside a signed OS release, never on its own.",
   "default_miner": "official",
   "miners": {
@@ -41,8 +41,17 @@
         "very-high": [
           "--very-high"
         ],
+        "ultra": [
+          "--ultra"
+        ],
+        "very-ultra": [
+          "--very-ultra"
+        ],
         "max": [
           "--max"
+        ],
+        "very-max": [
+          "--very-max"
         ]
       },
       "pool_default": "stratum+tcp://krx.suprnova.cc:4401",

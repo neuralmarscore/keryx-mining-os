@@ -37,6 +37,20 @@ class Pools(unittest.TestCase):
         for m in k.profile()["miners"].values():
             self.assertIn(m["pool_default"], k.pool_urls())
 
+    def test_every_tier_can_be_picked_and_started(self):
+        names = [n for n, _ in k.TIERS]
+        self.assertEqual(len(names), 10)   # auto + the nine First Contact tiers
+        flags = k.profile()["miners"]["official"]["tier_flags"]
+        self.assertEqual(set(flags), set(names))
+        for n in names:
+            self.assertEqual(flags[n], [] if n in ("auto", "default") else ["--" + n])
+            cfg, _, err = web.build_cfg({"wallet": WALLET, "worker": "rig1", "mode": "pool", "tier": n})
+            self.assertEqual((err, cfg["tier"]), ("", n))
+        cfg, _, _ = web.build_cfg({"wallet": WALLET, "worker": "rig1", "mode": "pool", "tier": "nonsense"})
+        self.assertEqual(cfg["tier"], "auto")
+        for step in "012":
+            self.assertIn("form", web.wizard({"wallet": WALLET, "worker": "rig1", "mode": "pool", "step": step}))
+
     def test_ping(self):
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))

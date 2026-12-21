@@ -62,7 +62,7 @@ systemctl daemon-reload
 
 FREE_GB=$(df -BG --output=avail /var/lib/keryx/models | tail -1 | tr -dc 0-9)
 if [ "${FREE_GB:-0}" -lt 40 ]; then
-  echo "  Note: only ${FREE_GB} GB free for AI models in /var/lib/keryx/models. Bigger tiers need 15-30 GB each."
+  echo "  Note: only ${FREE_GB} GB free for AI models in /var/lib/keryx/models. Bigger tiers need 15-40 GB each, the biggest 140 GB."
 fi
 
 say "Setup wizard"
