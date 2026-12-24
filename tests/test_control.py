@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(HERE), "bin")
@@ -31,7 +32,7 @@ CARD = {"uuid": "x", "temp": 60.0, "power": 150.0, "power_limit": 220.0, "pl_min
 
 
 def fake_cards(**over):
-    cards = [dict(CARD, index=0, name="RTX 3070"), dict(CARD, index=1, name="RTX 3060")]
+    cards = [dict(CARD, index=0, name="RTX 3070", uuid="GPU-a"), dict(CARD, index=1, name="RTX 3060", uuid="GPU-b")]
     d = {"cards": cards}
     d.update(over)
     with open(GPU_FILE, "w") as f:
@@ -291,6 +292,31 @@ class WatchdogTest(unittest.TestCase):
         finally:
             kc.threading.Timer = orig_timer
 
+    def test_no_reboot_while_something_is_installed(self):
+        kc.watchdog_once(lambda: {"total_hashrate_hs": 2e6})
+        write_gpus({"cards": []})
+        kc.watchdog_once(lambda: {"total_hashrate_hs": 1e6})
+        dpkg = kc.k.ROOT + "/var/lib/dpkg/lock-frontend"
+        os.makedirs(os.path.dirname(dpkg), exist_ok=True)
+        self.addCleanup(lambda: os.path.exists(dpkg) and os.remove(dpkg))
+
+        def look():
+            kc.WD["gpu_lost_since"] = time.time() - 301
+            return kc.watchdog_once(lambda: {"total_hashrate_hs": 1e6})
+        # apt's lock, held by another program like in real life
+        apt = subprocess.Popen([sys.executable, "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); fcntl.lockf(f, fcntl.LOCK_EX); "
+                                "print(1, flush=True); sys.stdin.read()", dpkg], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        with mock.patch.object(kc.threading, "Timer"), mock.patch.dict(os.environ, KERYX_TEST_MISMATCH="1"):
+            apt.stdout.readline()
+            self.assertIsNone(look())
+            apt.communicate()
+            for path in (kc.k.SETUP_LOCK, kc.k.UPDATE_LOCK):
+                lock = kc.k.try_lock(path)
+                self.assertIsNone(look(), path)
+                lock.close()
+            self.assertEqual(look(), "reboot")
+        self.assertIn("driver was updated", kc.wd_config()[1]["events"][-1]["detail"])
+
     def test_disabled_and_settings(self):
         kc.wd_save(cfg=kc.validate_watchdog({"enabled": False}))
         kc.watchdog_once(lambda: {"total_hashrate_hs": 2e6})
@@ -299,6 +325,218 @@ class WatchdogTest(unittest.TestCase):
         for bad in ({"stall_minutes": 1}, {"stall_minutes": "5"}, {"x": 1}, {"max_restarts_per_hour": 50}):
             with self.assertRaises(ValueError):
                 kc.validate_watchdog(bad)
+
+
+
+def plug(*uuids, **over):
+    """These cards are in the rig now, in this order, with the driver's defaults."""
+    write_gpus({"cards": [dict(CARD, index=i, name=u, uuid=u, **over) for i, u in enumerate(uuids)]})
+
+
+class CardCase(unittest.TestCase):
+    def setUp(self):
+        plug("A", "B")
+        kc._hot.clear()
+        self.addCleanup(kc._hot.clear)
+        self.addCleanup(kc.save_oc, {"confirmed": {}, "trial": None})
+        kc.save_oc({"confirmed": {}, "trial": None})
+        self.time, real = 0, time.time
+        for name, new in (("now", lambda: real() + self.time),):
+            old = getattr(kc, name)
+            setattr(kc, name, new)
+            self.addCleanup(setattr, kc, name, old)
+        orig = kc.k.systemctl
+        kc.k.systemctl = lambda *a: True
+        self.addCleanup(setattr, kc.k, "systemctl", orig)
+
+    def confirm(self, **settings):
+        """Overclock given and kept as in Sentinel: _0={...} for card 0."""
+        kc.start_trial({i[1:]: s for i, s in settings.items()}, 60, "pc")
+        kc.confirm_trial()
+
+    def boot(self, *uuids):
+        plug(*uuids)
+        kc.restore_after_boot(wait_s=0, poll=0)
+        return {c["uuid"]: c["power_limit"] for c in read_gpus()["cards"]}
+
+
+class SettingsFollowTheCard(CardCase):
+    def test_cards_moved_and_replaced(self):
+        self.confirm(_0={"pl": 150}, _1={"pl": 180})
+        self.assertEqual(self.boot("B", "A"), {"B": 180.0, "A": 150.0})
+        self.assertEqual(kc.status()["oc"]["confirmed"], {"0": {"pl": 180}, "1": {"pl": 150}})     # what Sentinel shows
+        self.assertEqual(self.boot("C", "B"), {"C": 220.0, "B": 180.0})                            # C is new, A is away
+        self.confirm(_0={"pl": 200})
+        self.assertEqual(self.boot("A", "B", "C"), {"A": 150.0, "B": 180.0, "C": 200.0})           # A is back
+        self.assertEqual(self.boot("D"), {"D": 220.0})
+        self.assertEqual(self.boot("C"), {"C": 200.0})
+
+    def test_new_trial_after_a_move(self):
+        self.confirm(_0={"pl": 150})
+        plug("B", "A")                                       # Sentinel is quicker than restore_after_boot
+        kc.start_trial({"0": {"pl": 190}}, 60, "pc")
+        self.assertEqual(kc.oc_state()["trial"]["settings"], {"1": {"pl": 150}, "0": {"pl": 190}})
+        kc.revert_trial("test")
+        self.assertEqual({c["uuid"]: c["power_limit"] for c in read_gpus()["cards"]}, {"A": 150.0, "B": 220.0})
+
+    def test_reset_forgets_cards_that_are_away_too(self):
+        self.confirm(_0={"pl": 150}, _1={"pl": 180})
+        self.boot("B")
+        kc.reset_oc()
+        self.assertEqual(self.boot("A", "B"), {"A": 220.0, "B": 220.0})
+
+    def test_driver_that_answers_late(self):
+        self.confirm(_0={"pl": 150})
+        write_gpus({"cards": [], "broken": True})
+        self.assertEqual(kc.status()["oc"]["confirmed"], {"0": {"pl": 150}})
+        write_gpus({"cards": []})
+        kc.status()
+        self.assertEqual(self.boot("B", "A"), {"B": 220.0, "A": 150.0})
+
+    def test_settings_of_an_older_version(self):
+        kc.save_oc({"confirmed": {"1": {"pl": 150}}, "trial": None})     # no cards remembered
+        kc.status()
+        self.assertEqual(self.boot("B", "A"), {"B": 150.0, "A": 220.0})
+
+
+class Heat(CardCase):
+    def look(self, seconds, *temps):
+        self.time += seconds
+        d = read_gpus()
+        for c, t in zip(d["cards"], temps):
+            c["temp"] = t
+        write_gpus(d)
+        return kc.watch_heat_once()
+
+    def test_what_heats_is_taken_back(self):
+        self.confirm(_0={"pl": 240, "fan": 40, "core": 1500}, _1={"pl": 150, "fan": 40})
+        self.assertIsNone(self.look(0, 90.0, 60.0))
+        self.assertIsNone(self.look(30, 90.0, 60.0))         # a short peak is fine
+        self.assertIsNone(self.look(5, 80.0, 60.0))
+        self.assertIsNone(self.look(5, 90.0, 60.0))
+        self.assertIsNone(self.look(55, 90.0, 60.0))
+        self.assertEqual(self.look(10, 90.0, 60.0), "eased")
+        c = cards()
+        self.assertEqual((c[0]["power_limit"], c[0]["fan_set"], c[0]["core_lock"]), (220.0, None, 1500))
+        self.assertEqual((c[1]["power_limit"], c[1]["fan_set"]), (150.0, 40))                # the other card is fine
+        self.assertEqual(kc.oc_state()["confirmed"], {"0": {"core": 1500}, "1": {"pl": 150, "fan": 40}})
+        self.assertIn("90 °C: fan back to automatic and power limit back to default", kc.status()["last_revert"]["detail"])
+
+    def test_what_cools_stays_and_the_owner_is_told(self):
+        self.confirm(_0={"pl": 150, "core": 1200})
+        self.look(0, 90.0)
+        self.assertEqual(self.look(61, 90.0), "told")
+        self.assertIsNone(self.look(600, 90.0))              # once an hour is enough
+        self.assertEqual(self.look(3600, 90.0), "told")
+        self.assertEqual(cards()[0]["power_limit"], 150.0)
+        self.assertEqual(kc.read_log(1)[0]["op"], "gpu_hot")
+
+    def test_only_confirmed_settings(self):
+        self.look(0, 95.0)
+        self.assertIsNone(self.look(99, 95.0))               # nothing set: the card looks after itself
+        kc.start_trial({"0": {"fan": 40}}, 60, "pc")
+        self.look(0, 95.0)
+        self.assertIsNone(self.look(99, 95.0))               # the watch of the trial does that
+        self.assertTrue(kc.oc_state()["trial"])
+
+
+class Connections(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.old = {n: getattr(kc, n) for n in ("HANDSHAKE_S", "REQUEST_S")}
+        kc.HANDSHAKE_S = kc.REQUEST_S = 1
+        ready = []
+        threading.Thread(target=kc.serve, kwargs={"host": "127.0.0.1", "port": 0, "ready": ready}, daemon=True).start()
+        while not ready:
+            time.sleep(0.02)
+        cls.port = ready[0]
+
+    @classmethod
+    def tearDownClass(cls):
+        for n, v in cls.old.items():
+            setattr(kc, n, v)
+
+    def silent(self, ip):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5, source_address=(ip, 0))
+        self.addCleanup(s.close)
+        return s
+
+    def closed_after(self, s):
+        t = time.monotonic()
+        try:
+            while s.recv(1000):
+                pass
+        except ConnectionError:
+            pass
+        return time.monotonic() - t
+
+    def test_one_device_cannot_block_the_others(self):
+        before = threading.active_count()
+        socks = [self.silent("127.0.0.2") for _ in range(100)]
+        time.sleep(0.2)
+        self.assertLessEqual(threading.active_count() - before, kc.MAX_CONN_IP)
+        self.assertTrue(exchange(self.port, {"v": 1, "op": "hello"})[0]["ok"])          # from 127.0.0.1
+        self.assertLess(self.closed_after(socks[0]), 3)                                  # and the silent ones are cut off
+        time.sleep(0.3)
+        for _ in range(kc.MAX_CONN_IP * 2):                                              # every place is free again
+            self.assertTrue(exchange(self.port, {"v": 1, "op": "hello"})[0]["ok"])
+
+    def test_total(self):
+        slots = kc.k.Slots(kc.MAX_CONN, kc.MAX_CONN_IP)
+        self.assertEqual(sum(slots.take(f"10.0.0.{i}") for i in range(99)), kc.MAX_CONN)
+        slots.give_back("10.0.0.0")
+        self.assertTrue(slots.take("10.0.0.0"))
+        self.assertFalse(slots.take("10.0.0.0"))
+
+    def test_drop_by_drop(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        with ctx.wrap_socket(self.silent("127.0.0.3")) as s:
+            t = time.monotonic()
+            with self.assertRaises(OSError):
+                while time.monotonic() - t < 5:
+                    s.sendall(b" ")
+                    time.sleep(0.1)
+            self.assertLess(time.monotonic() - t, 3)
+
+    def test_wrong_codes_do_not_hold_up_commands(self):
+        pub = base64.b64encode(b"x" * 32).decode()
+        t = threading.Thread(target=kc.handle_pair, args=({"pub": pub, "mac": "wrong"}, "fp"))
+        t.start()
+        time.sleep(0.2)
+        got = kc.LOCK.acquire(timeout=0.2)
+        self.assertTrue(got and t.is_alive())
+        kc.LOCK.release()
+        t.join()
+
+
+class NewMiner(unittest.TestCase):
+    def test_the_loop_looks_at_the_node(self):
+        looked, sleeps = [], []
+
+        def sleep(s):
+            sleeps.append(s)
+            if len(sleeps) == 4:
+                raise KeyboardInterrupt
+        with mock.patch.object(kc.time, "sleep", sleep), mock.patch.object(kc.k.NodeWatch, "look", lambda self: looked.append(1)), \
+                mock.patch.object(kc, "watchdog_once"), mock.patch.object(kc, "check_new_miner"):
+            self.assertRaises(KeyboardInterrupt, kc.watchdog_loop)
+        self.assertEqual(len(looked), 2)                                     # every other round of 30 seconds
+
+    def test_no_test_can_restart_this_pc(self):
+        self.assertFalse(kc.k.systemctl("reboot"))
+
+    def test_only_a_miner_on_trial_is_checked(self):
+        calls, run = [], kc.subprocess.run
+        kc.subprocess.run = lambda cmd, **kw: calls.append(cmd[1:])
+        try:
+            for trial in (None, {"version": "1"}):
+                kc.k.save_json(kc.k.STATE_FILE, {"trial": trial})
+                kc.check_new_miner()
+        finally:
+            kc.subprocess.run = run
+            os.remove(kc.k.STATE_FILE)
+        self.assertEqual(calls, [[kc.k.OPT + "/bin/keryx-update", "verify"]])
 
 
 if __name__ == "__main__":

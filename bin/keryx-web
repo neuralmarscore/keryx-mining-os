@@ -14,20 +14,28 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import keryxos as k  # noqa: E402
 
 PORT = int(os.environ.get("KERYX_WEB_PORT", "80"))
 PIN_FILE = k.VAR + "/setup-code"
-ADDR_RE = re.compile(r"^keryx:[a-z0-9]{40,90}$")
-JOB = {"state": "idle", "log": []}            # progress of the install after the wizard
+MAX_CONN, MAX_CONN_IP = 64, 16                # open connections: in total, and from one address (a browser opens several)
+SILENT_S, REQUEST_S = 15, 60                  # a connection is closed after this time without data, and in any case
+JOB: dict[str, Any] = {"state": "idle", "log": [], "warning": ""}      # progress of the install after the wizard
+JOB_LOCK = threading.Lock()                   # only one install at a time, also after a double tap on INSTALL
+HELD: dict = {}                                     # the lock that keeps keryx-firstboot from restarting the rig meanwhile
+DRIVER_BUSY = ("The NVIDIA driver is still being installed. The rig restarts by itself when that is done (5-15 minutes): "
+               "then open this page again and enter your settings.")
+LAST_FORM: dict = {}                                # what was entered before a failed install, to fill the wizard in again
 
 # --- look: logo and icons of Sentinel (static copy), otherwise simple stand-ins ---
 LOGO = ('<svg viewBox="0 0 64 72" fill="none" stroke="#3dff5f" stroke-width="3"><path d="M32 3L60 14v24c0 16-12 26-28 31'
         'C16 64 4 54 4 38V14z"/><path d="M24 20v32M24 38l14-18M29 33l11 19"/></svg>')
-ICON = {}
+ICON: dict[str, str] = {}
 # This page runs as root, so it never imports Sentinel's code: its logo and icons are a static copy that ships
 # (signed) with the OS tools.
 _A = k.load_json(os.path.join(os.path.dirname(os.path.realpath(__file__)), "keryx-web-assets.json"))
@@ -95,16 +103,57 @@ def pin():
     return p
 
 
+class PinGuard:
+    """Slows down guessing of the setup code. 5 wrong codes from one address, or 20 from all together, and no code is
+    accepted (also not the right one) until the oldest is a minute old. All 10^6 codes would then take over a month."""
+    WINDOW, PER_IP, TOTAL = 60, 5, 20
+
+    def __init__(self):
+        self.fails: deque = deque()                # (time, address) of the wrong codes of the last minute
+        self.lock = threading.Lock()
+
+    def _wait(self, ip, now):
+        while self.fails and now - self.fails[0][0] >= self.WINDOW:
+            self.fails.popleft()
+        mine = [t for t, a in self.fails if a == ip]
+        until = [ts[-n] + self.WINDOW for ts, n in ((mine, self.PER_IP), ([t for t, _ in self.fails], self.TOTAL)) if len(ts) >= n]
+        return max(1, int(max(until) - now + 0.999)) if until else 0
+
+    def check(self, code, ip, now=None):
+        """(code is right, seconds to wait). An empty code is not a guess."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            wait = self._wait(ip, now)
+            if wait or not code:
+                return False, wait
+            if secrets.compare_digest(code.encode(), pin().encode()):
+                return True, 0
+            self.fails.append((now, ip))
+            return False, self._wait(ip, now)
+
+
+GUARD = PinGuard()
+
+
 def configured():
-    return bool(k.rig().get("wallet")) and JOB["state"] in ("idle", "done")
+    return k.setup_done() and JOB["state"] != "running"
 
 
-def port_open(host, port):
-    try:
-        with socket.create_connection((host, port), timeout=2):
-            return True
-    except OSError:
-        return False
+def claim_job(form):
+    """True if this request may start the install, False if one is already running, None while the NVIDIA driver is
+    being installed: the rig restarts after that, which must not happen while a disk is formatted."""
+    with JOB_LOCK:
+        if JOB["state"] == "running":
+            return False
+        lock = k.try_lock(k.SETUP_LOCK)
+        if not lock:
+            return None
+        HELD["lock"] = lock
+        JOB.update(state="running", log=[], warning="")
+        LAST_FORM.clear()
+        # the disk is left out: it has to be picked and confirmed again before anything is erased a second time
+        LAST_FORM.update({a: b for a, b in form.items() if a not in ("pin", "go", "step", "disk", "erase_ok")})
+        return True
 
 
 def spare_disks():
@@ -125,16 +174,21 @@ def spare_disks():
     return out
 
 
-def run_job(cfg, disk):
+def run_job(cfg, disk, cert=""):
     """After the wizard: optional data disk, driver check, miner + Sentinel install, start services."""
     def say(msg):
         JOB["log"].append(time.strftime("%H:%M:%S ") + msg)
-    JOB.update(state="running", log=[])
     try:
         if disk:
             say(f"preparing /dev/{disk} for AI models (erasing it)")
-            subprocess.run([os.path.join(k.OPT, "bin", "keryx-data-disk"), disk], check=True, capture_output=True, text=True)
+            p = subprocess.run([os.path.join(k.OPT, "bin", "keryx-data-disk"), disk], capture_output=True, text=True)
+            if p.returncode != 0:
+                for line in (p.stdout + p.stderr).strip().splitlines()[-4:]:
+                    say("  " + line)
+                raise RuntimeError(f"/dev/{disk} could not be prepared, see above. You can retry from this page.")
             say("data disk ready")
+        if cert:
+            k.save_cert(cert)
         k.write_rig(cfg)
         say("settings saved")
         for args, what in ((["sentinel"], "Node Sentinel"), (["install"], "Keryx miner (official release, checksum verified)")):
@@ -142,7 +196,14 @@ def run_job(cfg, disk):
             p = subprocess.run([sys.executable, os.path.join(k.OPT, "bin", "keryx-update"), *args], capture_output=True, text=True)
             for line in (p.stdout + p.stderr).strip().splitlines()[-6:]:
                 say("  " + line.replace("[keryx-os] ", ""))
-            if p.returncode not in (0, 2):
+            if args == ["install"] and p.returncode == 2:
+                JOB["warning"] = ("The miner did not start." if k.gpus() else "The miner did not start: no NVIDIA card answers. "
+                                  "Check on the rig's screen whether the driver is installed.")
+            elif args == ["install"] and p.returncode == 0:
+                problem = k.start_problem()
+                if problem:
+                    JOB["warning"] = "The miner did not start. " + problem
+            elif p.returncode != 0:
                 if args == ["sentinel"] and os.path.isfile(os.path.join(k.SENTINEL_DIR, "app", "app.py")):
                     say("  keeping the Node Sentinel that is already installed")
                     continue
@@ -151,7 +212,7 @@ def run_job(cfg, disk):
             k.systemctl("enable", unit)
             k.systemctl("restart", unit)
         k.systemctl("enable", "--now", "keryx-update.timer")
-        say("all services started")
+        say("all services started" if not JOB["warning"] else "Node Sentinel started, the miner did not")
         JOB["state"] = "done"
         try:
             os.remove(PIN_FILE)
@@ -160,10 +221,59 @@ def run_job(cfg, disk):
     except Exception as e:
         say(f"problem: {e}")
         JOB["state"] = "failed"
+    finally:
+        if "lock" in HELD:
+            HELD.pop("lock").close()
+
+
+class Server(ThreadingHTTPServer):
+    """Few connections at a time, each with a time limit: one device in the network cannot block the setup."""
+    request_queue_size = 64
+
+    def __init__(self, *a, **kw):
+        self.slots, self.since = k.Slots(MAX_CONN, MAX_CONN_IP), {}
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if not self.slots.take(client_address[0]):
+            return self.shutdown_request(request)
+        self.since[request] = time.monotonic()
+        try:
+            super().process_request(request, client_address)
+        except Exception:                          # no more threads
+            self._over(request, client_address)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._over(request, client_address)
+
+    def _over(self, request, client_address):
+        self.since.pop(request, None)
+        self.slots.give_back(client_address[0])
+
+    def service_actions(self):
+        """Called about twice a second: also ends connections that send a byte now and then, to stay open."""
+        for request, t in list(self.since.items()):
+            if time.monotonic() - t > REQUEST_S:
+                try:
+                    request.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], OSError):       # a closed connection is nothing to report
+            super().handle_error(request, client_address)
 
 
 class H(BaseHTTPRequestHandler):
     server_version = "KeryxMiningOS"
+
+    def setup(self):
+        self.timeout = SILENT_S  # type: ignore[misc]
+        super().setup()
 
     def _send(self, body, code=200, ctype="text/html; charset=utf-8", headers=()):
         data = body.encode() if isinstance(body, str) else body
@@ -186,63 +296,82 @@ class H(BaseHTTPRequestHandler):
 
     def _form(self):
         n = int(self.headers.get("Content-Length") or 0)
-        return {a: b[0] for a, b in urllib.parse.parse_qs(self.rfile.read(min(n, 20000)).decode()).items()}
+        return {a: b[0] for a, b in urllib.parse.parse_qs(self.rfile.read(max(0, min(n, 20000))).decode()).items()}
 
     def _pin_ok(self, q):
-        return secrets.compare_digest(q.get("pin", ""), pin())
+        """True if the setup code is right, otherwise the answer (code page) has been sent."""
+        code = q.get("pin", "")
+        good, wait = GUARD.check(code, self.client_address[0])
+        if not good:
+            self._send(pin_page(bool(code), wait), 429 if wait else 403 if code else 200)
+        return good
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = {a: b[0] for a, b in urllib.parse.parse_qs(u.query).items()}
         if u.path == "/progress.json":
             return self._send(json.dumps(JOB), ctype="application/json")
-        if JOB["state"] in ("running", "failed") or (JOB["state"] == "done" and u.path == "/install"):
+        if JOB["state"] == "running" or (JOB["state"] == "done" and u.path == "/install"):
             return self._send(install_page())
         if configured():
             return self._to_sentinel()
+        if JOB["state"] == "failed" and not ("retry" in q or "pin" in q):
+            return self._send(install_page())
         if not self._pin_ok(q):
-            return self._send(pin_page(bool(q.get("pin"))))
-        return self._send(wizard(q))
+            return
+        return self._send(wizard({**LAST_FORM, **q}))
 
     def do_POST(self):
         f = self._form()
-        if configured() or JOB["state"] == "running":
+        if JOB["state"] == "running":
+            return self._send("", 303, headers=[("Location", "/install")])
+        if configured():
             return self._to_sentinel()
         if not self._pin_ok(f):
-            return self._send(pin_page(True), 403)
+            return
         if f.get("go") == "install":
             cfg, disk, err = build_cfg(f)
+            err = err or k.driver_problem(cfg["miner"]) or space_error(f, cfg, disk)
+            cert, err = ("", err) if err else solo_code(f, cfg)
             if err:
-                return self._send(wizard(f, err))
-            threading.Thread(target=run_job, args=(cfg, disk), daemon=True).start()
-            time.sleep(0.3)
+                return self._send(wizard({**f, "step": error_step(err), "go": ""}, err))
+            claimed = claim_job(f)
+            if claimed is None:
+                return self._send(wizard({**f, "step": "3", "go": ""}, DRIVER_BUSY))
+            if claimed:
+                threading.Thread(target=run_job, args=(cfg, disk, cert), daemon=True).start()
             return self._send("", 303, headers=[("Location", "/install")])
         return self._send(wizard(f))
 
 
-def pin_page(wrong):
+def pin_page(wrong, wait=0):
+    note = f"Too many wrong codes. Please wait {wait} seconds and try again." if wait else "Wrong code." if wrong else ""
     return page(f"""<form class="panel cut" method="get"><div class="ttl">// SETUP CODE</div>
 <p>Enter the 6-digit code shown on the rig's screen. Scanning the QR code there fills it in for you.</p>
 <input type="text" name="pin" inputmode="numeric" maxlength="6" autofocus placeholder="000000">
-{'<p class="err">Wrong code.</p>' if wrong else ''}<div class="foot"><button class="btn cut">CONTINUE ›</button></div></form>""")
+{f'<p class="err">{note}</p>' if note else ''}<div class="foot"><button class="btn cut">CONTINUE ›</button></div></form>""")
 
 
 def hidden(f, skip=()):
     return "".join(f'<input type="hidden" name="{html.escape(a)}" value="{html.escape(b)}">' for a, b in f.items()
-                   if a not in skip and a not in ("go",))
+                   if a not in skip and a != "go")
 
 
 def wizard(f, err=""):
     step = int(f.get("step", 0) or 0)
     if f.get("go") == "next":
-        err = err or (build_cfg(f)[2] if step < 2 else "")
+        if not err and step < 3:
+            cfg, disk, err = build_cfg(f)
+            err = err or (k.driver_problem(cfg["miner"]) or space_error(f, cfg, disk) if step == 2 else "")
+            if step == 0 and err and error_step(err) != "0":
+                err = ""                            # about the next page, and can only be fixed there
         if not err:
             step += 1
     elif f.get("go") == "back":
         step = max(0, step - 1)
     e = lambda v: html.escape(f.get(v, ""))
     errbox = f'<div class="panel cut err">{html.escape(err)}</div>' if err else ""
-    prof = k.profile().get("miners", {}).get(f.get("miner") or k.profile().get("default_miner"), {})
+    prof = k.profile().get("miners", {}).get(f.get("miner") or k.best_miner(), {})
     if step == 0:
         body = f"""<div class="panel cut"><div class="ttl">// WALLET</div>
 <label>KERYX WALLET ADDRESS</label><input type="text" name="wallet" value="{e('wallet')}" placeholder="keryx:…" autocomplete="off">
@@ -255,14 +384,14 @@ def wizard(f, err=""):
                 ("gear", "Updates install by themselves, with automatic rollback")]) + "</div>"
     elif step == 1:
         m = f.get("mode") or "pool"
-        local = port_open("127.0.0.1", 22110)
+        local = k.port_open("127.0.0.1", 22110)
         opt = lambda v, i, t, d, extra="": (f'<label class="opt"><input type="radio" name="mode" value="{v}" {"checked" if m == v else ""}>'
                                             f'<div class="panel cut">{ic(i, 44)}<b>{t}</b>{d}{extra}</div></label>')
-        body = f'<div class="opts">' + opt("pool", "bolt", "POOL · NO NODE", "The miner talks directly to the pool. Easiest.",
-                                           pool_picker(f, prof)) \
+        body = '<div class="opts">' + opt("pool", "bolt", "POOL · NO NODE", "The miner talks directly to the pool. Easiest.",
+                                          pool_picker(f, prof)) \
             + opt("solo-net", "ram", "NODE IN MY NETWORK", f"Solo mining with a node that already runs at home, e.g. on a mini PC. It must be keryxd v{k.MIN_NODE} or newer.",
                   f'<label>NODE IP ADDRESS</label><input type="text" name="node_host" value="{e("node_host")}" placeholder="192.168.1.20">') \
-            + opt("solo-local", "cube", "NODE ON THIS RIG", "Solo with a keryxd that runs on this machine. "
+            + opt("solo-local", "cube", "NODE ON THIS RIG", "Solo with a keryxd that runs on this machine. The rig keeps it up to date if it runs as a systemd service. "
                   + ("<b class=neon>Found one running.</b>" if local else "Not found right now.")) + "</div>"
     elif step == 2:
         gp = k.gpus()
@@ -271,17 +400,22 @@ def wizard(f, err=""):
                        for i, (n, c, d) in enumerate(gp)) or '<p class="err">No NVIDIA GPU found yet. If the driver is still being installed, wait for the reboot and reload this page.</p>'
         sel = "".join(f'<option value="{v}" {"selected" if f.get("tier", "auto") == v else ""}>{t}</option>' for v, t in k.TIERS)
         allm = k.profile()
-        cur = f.get("miner") or allm.get("default_miner")
+        best = k.best_miner(allm)
+        cur = f.get("miner") or best
         msel = "".join(f'<option value="{v}" {"selected" if cur == v else ""}>{html.escape(m.get("name", v))}'
-                       f'{" (recommended)" if v == allm.get("default_miner") else ""}</option>' for v, m in allm.get("miners", {}).items())
+                       f'{" (recommended)" if v == best else ""}</option>' for v, m in allm.get("miners", {}).items())
         disks = spare_disks()
-        dsel = '<option value="">Keep models on the USB stick</option>' + "".join(
+        dsel = f'<option value="">Keep models on {models_place()}</option>' + "".join(
             f'<option value="{d["name"]}" {"selected" if f.get("disk") == d["name"] else ""}>/dev/{d["name"]} · {d["size"] / 1e9:.0f} GB · '
             f'{html.escape(d["model"])} {d["tran"]} (will be erased)</option>' for d in disks)
+        space = ('<label class="opt" style="margin-top:12px"><input type="checkbox" name="space_ok" value="1"> '
+                 + ("Install anyway, with the biggest model that fits." if f.get("tier", "auto") == "auto"
+                    else "Install anyway, I will make room for the models myself.") + "</label>") if "space" in err else ""
         body = f"""<div class="panel cut"><div class="ttl">// GPUS</div>{rows}<label>MINER</label><select name="miner">{msel}</select>
 <label>AI MODEL TIER</label><select name="tier">{sel}</select></div>
 <div class="panel cut"><div class="ttl">// STORAGE FOR AI MODELS</div>
-<p class="mut">AI models need about 7 to 40 GB each, up to 140 GB for the biggest tier. Around the First Contact upgrade two models can be stored per tier. A spare SSD is faster and saves your USB stick.</p><select name="disk">{dsel}</select>
+<p class="mut">AI models need about 5 to 25 GB each for cards up to 32 GB, 60 to 250 GB for bigger ones. Around the First Contact upgrade two models can be stored per tier. A spare SSD is faster and saves your USB stick.</p>
+<p class="mut">Free now on {models_place()}: about {k.models_free_gb():.0f} GB.</p><select name="disk">{dsel}</select>{space}
 <label class="opt" style="margin-top:12px"><input type="checkbox" name="erase_ok" value="1" {"checked" if f.get("erase_ok") else ""}>
  I understand the selected disk will be completely erased.</label>
 <label>AUTOMATIC UPDATES</label><select name="auto_update"><option value="1">On, with rollback (recommended)</option>
@@ -289,14 +423,14 @@ def wizard(f, err=""):
     else:
         cfg, disk, err2 = build_cfg(f)
         if err2:
-            return wizard({**f, "step": "0" if "wallet" in err2.lower() or "rig name" in err2.lower() else "1", "go": ""}, err2)
-        rows = [("Wallet", cfg["wallet"][:14] + "…" + cfg["wallet"][-6:]), ("Rig name", cfg["worker"]),
-                ("Mode", "Pool · " + cfg["server"] if cfg["mode"] == "pool" else "Solo · node " + cfg["node_host"]),
-                ("Miner", k.profile().get("miners", {}).get(cfg["miner"], {}).get("name", cfg["miner"])), ("AI tier", cfg["tier"]), ("Models on", f"/dev/{disk} (erased)" if disk else "USB stick"),
-                ("Auto-update", "on" if cfg["auto_update"] else "off")]
+            return wizard({**f, "step": error_step(err2), "go": ""}, err2)
+        summary = [("Wallet", cfg["wallet"][:14] + "…" + cfg["wallet"][-6:]), ("Rig name", cfg["worker"]),
+                   ("Mode", "Pool · " + cfg["server"] if cfg["mode"] == "pool" else "Solo · node " + cfg["node_host"]),
+                   ("Miner", k.profile().get("miners", {}).get(cfg["miner"], {}).get("name", cfg["miner"])), ("AI tier", cfg["tier"]),
+                   ("Models on", f"/dev/{disk} (erased)" if disk else models_place()), ("Auto-update", "on" if cfg["auto_update"] else "off")]
         body = '<div class="panel cut"><div class="ttl">// CHECK AND INSTALL</div>' + "".join(
             f'<div class="row"><span style="width:160px;font-weight:700">{a}</span><span class="neon">{html.escape(str(b))}</span></div>'
-            for a, b in rows) + "</div>"
+            for a, b in summary) + "</div>" + solo_panel(f, cfg)
     back = '<button class="btn g cut" name="go" value="back">‹ BACK</button>' if step else ""
     nxt = ('<button class="btn cut" name="go" value="install">INSTALL ›</button>' if step == 3
            else '<button class="btn cut" name="go" value="next">NEXT ›</button>')
@@ -304,7 +438,7 @@ def wizard(f, err=""):
                 f'<input type="hidden" name="step" value="{step}"><div class="foot">{back}{nxt}</div></form>', step)
 
 
-PINGS = {"t": 0.0, "res": {}}
+PINGS: dict[str, Any] = {"t": 0.0, "res": {}}
 
 
 def pool_pings():
@@ -318,7 +452,7 @@ def pool_picker(f, prof):
     """Drop-down of the known KRX pools with fee and ping (fastest first), plus a field for any other pool."""
     pings = pool_pings()
     rows = []
-    for name, fee, web, official_only, servers in k.pools():
+    for name, fee, _web, official_only, servers in k.pools():
         for label, url in servers:
             ms = pings.get(url)
             rows.append((ms if ms is not None else 9e9, name, label, url, fee, official_only))
@@ -342,20 +476,67 @@ def e_(v):
 
 
 def fields_of(step):
-    return [("wallet", "worker"), ("mode", "pool_pick", "server", "node_host"), ("miner", "tier", "disk", "erase_ok", "auto_update"), ()][min(step, 3)]
+    return [("wallet", "worker"), ("mode", "pool_pick", "server", "node_host"), ("miner", "tier", "disk", "erase_ok", "space_ok", "auto_update"), ("solo_code",)][min(step, 3)]
+
+
+def models_place():
+    """Where AI models go without a new disk. A data disk from an earlier try is already mounted and is used again."""
+    return "the data disk that is already set up" if os.path.ismount(k.MODELS) else "the USB stick"
+
+
+def space_error(f, cfg, disk):
+    """"" if the AI models fit or the user wants to install anyway."""
+    k.look_at_network()
+    size = next((d["size"] for d in spare_disks() if d["name"] == disk), None) if disk else None
+    problem = "" if f.get("space_ok") else k.space_problem(cfg, size)
+    return problem and problem + " Pick a spare disk or a smaller AI model tier, or use a bigger USB stick."
+
+
+def solo_code(f, cfg):
+    """(new code from the wallet or "", error). Solo mining needs the wallet's authorisation once."""
+    if not k.solo_problem(cfg):
+        return "", ""
+    code = k.read_cert(f.get("solo_code", ""))
+    if f.get("solo_code", "").strip() and not code:
+        return "", "Not authorised: a code has 128 characters (0-9, a-f)."
+    return code, k.cert_problem(cfg["wallet"], code)
+
+
+def solo_panel(f, cfg):
+    if cfg["mode"] == "pool":
+        return ""
+    if not k.solo_problem(cfg):
+        return '<div class="panel cut"><div class="ttl">// SOLO MINING</div><p>This rig is already authorised by your wallet.</p></div>'
+    try:
+        key = k.escrow_pubkey()
+    except (OSError, ValueError) as e:
+        return f'<div class="panel cut err">{html.escape(str(e))}</div>'
+    return f"""<div class="panel cut"><div class="ttl">// AUTHORISE THIS RIG IN YOUR WALLET</div>
+<p>Solo mining needs this once: your wallet confirms that this rig works for your address. The miner does not start without it.</p>
+<label>1. IN YOUR WALLET, CARD "AUTHORISE A MINER", PASTE THIS KEY</label>
+<input type="text" readonly value="{key}" onclick="this.select()">
+<label>2. PASTE THE CODE FROM THE WALLET HERE</label>
+<input type="text" name="solo_code" value="{e_(f.get('solo_code'))}" placeholder="128 characters" autocomplete="off">
+<div class="mut" style="font-size:15px;margin-top:6px">The code is not secret. Never enter a seed phrase or private key.</div></div>"""
+
+
+def error_step(err):
+    """The wizard page on which an error can be fixed."""
+    e = err.lower()
+    return "3" if "authorised" in e else "0" if "wallet" in e or "rig name" in e else "2" if "disk" in e or "driver" in e else "1"
 
 
 def build_cfg(f):
     w = f.get("wallet", "").strip()
-    if not ADDR_RE.match(w):
-        return None, None, "That wallet address does not look right (keryx:… expected)."
+    if not k.wallet_key(w):
+        return None, None, "That wallet address is not valid, a letter may be wrong or missing. Copy it from your wallet again (keryx:…)."
     worker = f.get("worker", "").strip() or socket.gethostname()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", worker):
         return None, None, "Rig name: letters, numbers, - and _ only (max 32)."
     cfg = {"wallet": w, "worker": worker, "tier": f.get("tier") if f.get("tier") in dict(k.TIERS) else "auto",
            "extra_args": "", "auto_update": f.get("auto_update", "1") == "1"}
     miners = k.profile().get("miners", {})
-    cfg["miner"] = f.get("miner") if f.get("miner") in miners else k.profile().get("default_miner")
+    cfg["miner"] = f.get("miner") if f.get("miner") in miners else k.best_miner()
     mode = f.get("mode") or "pool"
     if mode == "pool":
         pick = f.get("pool_pick", "")
@@ -365,9 +546,9 @@ def build_cfg(f):
             s = pick
         else:
             s = f.get("server", "").strip() or miners.get(cfg["miner"], {}).get("pool_default", "")
-        _pool = next((p for p in k.pools() if any(u == s for _, u in p[4])), None)
-        if _pool and _pool[3] and cfg["miner"] != "official" and f.get("miner"):
-            return None, None, f"{_pool[0]} only works with the official miner. Pick the official miner or another pool."
+        pool = next((p for p in k.pools() if any(u == s for _, u in p[4])), None)
+        if pool and pool[3] and cfg["miner"] != "official" and f.get("miner"):
+            return None, None, f"{pool[0]} only works with the official miner. Pick the official miner or another pool."
         if not s.startswith(("stratum+tcp://", "stratum+ssl://")) or not re.fullmatch(r"[\w+:/.\-]+", s):
             return None, None, "Pool URL must start with stratum+tcp:// or stratum+ssl://"
         cfg.update(mode="pool", server=s, node_ws="")
@@ -375,6 +556,8 @@ def build_cfg(f):
         ip = "127.0.0.1" if mode == "solo-local" else f.get("node_host", "").strip()
         if not re.fullmatch(r"[A-Za-z0-9.-]{1,64}", ip):
             return None, None, "Please enter the IP address of your node."
+        if k.wallet_key(w)[0] != 0:
+            return None, None, "Solo mining does not work with this kind of address (ECDSA or multisig). Pick a pool, or go back and enter a normal one."
         cfg.update(mode="solo", node_host=ip, server=f"grpc://{ip}:22110", node_ws=f"ws://{ip}:24110")
     disk = f.get("disk", "")
     if disk:
@@ -388,6 +571,12 @@ def build_cfg(f):
 def install_page():
     st = JOB["state"]
     log = html.escape("\n".join(JOB["log"]) or "starting …")
+    if st == "done" and JOB["warning"]:
+        body = (f'<div class="panel cut err"><div class="ttl">// SETUP DONE, BUT THE MINER IS NOT RUNNING</div><p>{html.escape(JOB["warning"])}</p>'
+                f'<div class="log">{log}</div></div><div class="panel cut"><p>Your settings are saved, and the rig keeps trying to start the '
+                'miner. Node Sentinel and the miner log show what is wrong.</p>'
+                '<div class="foot"><a class="btn cut" href="/">OPEN NODE SENTINEL ›</a></div></div>')
+        return page(body, 4)
     if st == "done":
         body = (f'<div class="panel cut"><div class="ttl">// RIG READY · MINING STARTED</div><div class="log">{log}</div></div>'
                 '<div class="panel cut"><p>The first start downloads the AI model (several GB). Shares follow after that. '
@@ -396,14 +585,13 @@ def install_page():
     if st == "failed":
         body = (f'<div class="panel cut err"><div class="ttl">// SOMETHING WENT WRONG</div><div class="log">{log}</div></div>'
                 '<div class="foot"><a class="btn cut" href="/?retry=1">BACK TO SETUP</a></div>')
-        JOB["state"] = "idle"
         return page(body, 3)
     return page(f'<div class="panel cut"><div class="ttl">// INSTALLING …</div><div class="log">{log}</div></div>', 3, refresh=3)
 
 
 def main():
     pin()
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    srv = Server(("0.0.0.0", PORT), H)
     print(f"[keryx-web] setup on http://{k.lan_ip()}:{PORT}/", flush=True)
     srv.serve_forever()
 

@@ -38,15 +38,45 @@ A small, headless operating system for Keryx mining rigs with NVIDIA cards. Flas
 ## Download and flash
 
 1. Download `keryx-mining-os-<version>.img.xz` from the [Releases page](../../releases).
-2. Flash it to a USB stick (8 GB or more) with [balenaEtcher](https://etcher.balena.io) or [Rufus](https://rufus.ie). Both take the `.img.xz` directly.
+2. Flash it to a USB stick (see [Which stick size](#which-stick-size)) with [balenaEtcher](https://etcher.balena.io) or [Rufus](https://rufus.ie). Both take the `.img.xz` directly.
 3. Plug the stick and a network cable into the rig and start it from the stick.
 4. Scan the QR code on the rig's screen, or open the address shown there on any PC in your home network, and enter the setup code.
+
+### Check the image (optional)
+
+From the first release with a `.img.xz.sha256.sig` file on, you can check that the image comes from the maintainer and was not swapped. Put the image, the `.sha256` and the `.sha256.sig` file into one folder, add [`release-signing.pub`](bin/release-signing.pub), and run (Linux, OpenSSL 3; replace the version):
+
+```bash
+F=keryx-mining-os-0.5.1.img.xz
+openssl pkeyutl -verify -pubin -inkey release-signing.pub -rawin -in $F.sha256 -sigfile $F.sha256.sig && sha256sum -c $F.sha256
+```
+
+It must say `Signature Verified Successfully` and `OK`. The key is the same one that every rig has in `/etc/keryx/release-signing.pub`: comparing with a rig, or with the maintainer on Discord, is safer than trusting the copy on GitHub alone.
+
+### Which stick size
+
+Allow about 8 GB for the system, the NVIDIA driver and the miner (an estimate, not measured on a real rig yet). The rest is for the AI model, and its size depends on your card. A rig with different cards needs one model for each tier in use.
+
+| Card | Model download | Stick, if the model stays on it |
+|---|---|---|
+| 8 GB | 4.5 GB | 16 GB |
+| 12 to 24 GB | 10 to 17 GB | 32 GB |
+| 32 GB | 24 GB | 64 GB |
+| 48 GB | 60 GB | 128 GB |
+| 80 to 96 GB | 71 to 97 GB | 128 GB |
+| 141 GB | 249 GB | spare SSD |
+
+With a spare SSD for the models, a 16 GB stick is enough for every card. The setup checks the space before it installs.
+
+**Until about a day after First Contact (26 December 2026)** the miner needs the model from before the upgrade as well, and does not mine without it: about 27 GB for 16 GB cards, 36 GB for 24 GB, 54 GB for 32 GB and 90 GB for 48 GB cards. If both do not fit, `auto` uses a smaller tier for these days and goes back to the big one by itself. If a model does not fit, downloaded ones that the rig does not need are deleted first, and only then.
 
 Notes:
 - **Secure Boot:** the stick boots with Secure Boot on. If Ubuntu has no signed driver for your card, the driver is built on the rig and Secure Boot has to be switched off in the BIOS.
 - **Maintenance login:** press Ctrl+Alt+F2. User `miner`, password `keryx`. You must pick a new password at the first login.
 - **SSH** is off. Turn it on after you changed the password: `sudo systemctl enable --now ssh`.
 - The first start of the miner downloads its AI model (several GB). Shares follow after that.
+- With the official miner the OS fetches the model from Keryx Labs' own mirror on Hugging Face, goes on where it was after an interruption and checks it (SHA-256). If the mirror fails, the miner downloads the model itself over IPFS.
+- Solo: the miner only starts once the node has caught up with the network, which can take hours for a new node. The rig's screen says so meanwhile.
 
 ## Features
 
@@ -55,11 +85,11 @@ Click a topic to open it.
 <details>
 <summary><b>Start and setup</b></summary>
 
-- **Bootable USB image:** Ubuntu 24.04 base, about 600 MB to download, fits on any 8 GB stick. UEFI (also with Secure Boot) and legacy BIOS.
+- **Bootable USB image:** Ubuntu 24.04 base, about 600 MB to download. UEFI (also with Secure Boot) and legacy BIOS.
 - **First start:** uses the full size of the stick, gives the rig its own name and keys, and installs Ubuntu's recommended NVIDIA driver. The rig restarts once by itself (5–15 minutes).
-- **Setup in the browser:** a wizard in the Sentinel look, protected by a 6-digit setup code from the rig screen. Steps: wallet → node (pool, solo with a node in your network, or solo on this rig) → GPUs & storage → install with a live log.
+- **Setup in the browser:** a wizard in the Sentinel look, protected by a 6-digit setup code from the rig screen (wrong codes are limited to 5 a minute, and open connections to 16 per device). If the install breaks off, the setup can be repeated from the phone. Steps: wallet → node (pool, solo with a node in your network, or solo on this rig) → GPUs & storage → install with a live log.
 - **Pool list with ping (new in 0.4.0):** the setup lists the known KRX pools (Suprnova, NeuroPool, NushyPool, Nodvexa, and a field for Cryo Pool, KeryxPool, CommunistPool or any other pool) with their fee and the ping from your rig, fastest first. The list ships inside the signed OS tools.
-- **AI models on a second disk (optional):** the wizard can format a spare disk for the AI models. It asks first, and never touches the system stick or a disk in use.
+- **AI models on a second disk (optional):** the wizard can format a spare disk for the AI models. It asks first, and never touches the system stick or a disk in use. If that disk is missing later, the miner waits for it and the rig's screen says so, instead of filling the USB stick.
 
 </details>
 
@@ -67,7 +97,7 @@ Click a topic to open it.
 <summary><b>Miner and updates</b></summary>
 
 - **Miner from its official release:** the official Keryx Labs `keryx-miner` by default, the Suprnova fork `keryx-miner-supr` as an option in the setup. Downloaded from the miner's own GitHub release and SHA-256 verified before it runs; not bundled or modified. The official miner's escrow key lives in its own folder that only the miner can read.
-- **Automatic updates with rollback:** every 6 hours. If a new miner does not start, the rig goes back to the previous one and skips that version.
+- **Automatic updates with rollback:** every 6 hours. A new miner is on trial until it has really mined for 10 minutes, also when it first downloads an AI model for hours. If it does not start, crashes 3 times or stays at 0 H/s for 45 minutes without a download, the rig goes back to the previous one and tries that version again a day later (3 times at most). Problems outside the miner (pool, network, NVIDIA driver) do not count.
 - **Ready for First Contact (new in 0.5.0):** the network upgrade at DAA 189,350,000 (about 26 December 2026, 14:00 UTC) brings nine AI tiers. The setup offers all of them, from 8 GB to 141 GB cards. With automatic updates on, the rig installs the new miner by itself once its maker releases it. With them off, run `sudo keryx-update install` before the upgrade. Solo miners also need `keryxd` v1.7.0 or newer.
 - **Miner profile:** where each miner comes from and how it is started lives in [`bin/miner-profile.json`](bin/miner-profile.json). It is part of the signed OS tools, so it can only change with a signed OS update, never on its own.
 
@@ -95,8 +125,10 @@ Steer your rigs from Node Sentinel on your PC (0.28.0 or newer). The rig side is
 - **Pairing proves both sides:** the PC and the rig each show that they know the pairing code and saw the same certificate (HMAC over the fingerprint). Someone in the middle is noticed and nothing is paired. Five wrong codes make a new code.
 - **Signed commands, always:** every command (also status requests) is signed with the paired PC's Ed25519 key, over the rig's fingerprint, a counter that must always grow, the command and its values. Changed or replayed commands are refused. There is no unsigned mode.
 - **No shell:** only a fixed list of commands exists. The rig itself checks every value against what the card allows (power limit between the card's min and max, clocks up to the card's maximum, fan within the driver's range).
-- **Overclocks on trial:** new values run on trial (2 minutes by default). Without **Keep** in Sentinel they are undone, also earlier when a card reaches 87 °C, the GPU driver fails or the miner stops. After a restart the confirmed values only come back once the miner has run for a minute.
-- **Watchdog (on by default):** a miner that hashed and then hangs at 0 H/s (or whose stats stop answering) for 10 minutes is restarted, at most 3 times an hour; after that it is reported instead. When the driver loses a GPU for 5 minutes the rig reboots, at most once an hour and 3 times a day. Sentinel shows every watchdog step and can send it to your phone (push) or by e-mail. Settings per rig in the FARM tab.
+- **Overclocks on trial:** new values run on trial (2 minutes by default). Without **Keep** in Sentinel they are undone, also earlier when a card reaches 87 °C, the GPU driver fails or the miner stops. After a restart the confirmed values only come back once the miner has run for a minute. They belong to the card, not to its slot: a card you move keeps its values, and a new card in its place starts with the defaults.
+- **Heat watch after Keep:** if a card with confirmed values stays at 87 °C or more for a minute, its fan goes back to automatic and a raised power limit back to the default, for good. Locked clocks and a lowered power limit stay, they keep the card cooler. The rig does not stop the miner; if that is not enough, the card slows itself down. The command log shows what happened.
+- **Crashes:** a miner that crashes is always started again, after 15 seconds and later up to 2 minutes. One you stop by hand stays stopped.
+- **Watchdog (on by default):** a miner that hashed and then hangs at 0 H/s (or whose stats stop answering) for 10 minutes is restarted, at most 3 times an hour; after that it is reported instead. When the driver loses a GPU for 5 minutes the rig reboots, at most once an hour and 3 times a day, but never while packages, an update or a setup are being installed. This also covers Ubuntu's automatic security updates of the NVIDIA driver: the cards do not answer after one until the rig restarts. Sentinel shows every watchdog step and can send it to your phone (push) or by e-mail. Settings per rig in the FARM tab.
 - **Log:** every command is kept on the rig with time and sender (`/var/lib/keryx/control/log.jsonl`) and shown in Sentinel.
 - Remove a paired PC on the rig: `sudo keryx-control list` and `sudo keryx-control unpair <name>` (`all` removes every one). Undo all overclocks: `sudo keryx-control reset-oc`.
 
@@ -110,14 +142,14 @@ Already have Ubuntu 22.04 or 24.04 on the rig? Copy this folder to it and run:
 sudo bash install.sh
 ```
 
-It checks the NVIDIA driver, asks for wallet, rig name, mode, AI tier and auto-update, installs the miner and Sentinel and shows a QR code at the end. Remove it again with `sudo bash uninstall.sh` (add `--all` to also delete models and history).
+It checks the NVIDIA driver, asks for wallet, rig name, mode, AI tier and auto-update, installs the miner and Sentinel and shows a QR code at the end. Remove it again with `sudo bash uninstall.sh` (add `--all` to also delete models, history and the two system users `keryx` and `keryx-dash`, and to take a separate disk for the models out of the system; the escrow key for solo rewards is then kept in `/root/keryx-escrow-<date>`).
 
 ## Everyday commands
 
 | What | Command |
 |---|---|
 | Status and versions | `keryx-update status` |
-| Look for a new miner | `keryx-update check` |
+| Look for a new miner | `sudo keryx-update check` |
 | Update the miner now | `sudo keryx-update install` |
 | Go back to the previous miner | `sudo keryx-update rollback` |
 | Update Sentinel / the OS tools | `sudo keryx-update sentinel` · `sudo keryx-update os` |
@@ -131,12 +163,18 @@ It checks the NVIDIA driver, asks for wallet, rig name, mode, AI tier and auto-u
 
 ## Known limitations (beta)
 
-- Tested in a virtual PC (UEFI): boot, growing the stick, rig identity, rig screen, setup page and Sentinel work. **Not yet tested on real rigs:** the NVIDIA driver install at first start, formatting a second disk, legacy BIOS boot. If you have a rig, the [hardware test checklist](docs/HARDWARE-TEST.md) walks you through it.
-- Solo mode needs a `keryxd` node in your network or on the rig. It must be v1.7.0 or newer, older nodes are disconnected from First Contact on. The OS does not install the node yet.
-- First Contact tiers: `ultra`, `very-ultra` and `max` mean 48, 80 and 96 GB cards in the First Contact miner, but 80, 96 and 141 GB in older ones; `very-max` (141 GB) is new. If you picked one of these by hand, check it after the miner update, or use `auto`. Whether the Suprnova fork accepts `very-max` is not known yet.
+- Tested in virtual PCs (UEFI and legacy BIOS): boot, growing the stick, rig identity, rig screen, setup page and Sentinel work. **Not yet tested on real rigs:** the NVIDIA driver install at first start, formatting a second disk, Secure Boot. If you have a rig, the [hardware test checklist](docs/HARDWARE-TEST.md) walks you through it.
+- Solo mode needs a `keryxd` node in your network or on the rig. It must be v1.7.0 or newer, older nodes are disconnected from First Contact on. The OS does not install the node, but with automatic updates it keeps a node on the rig itself up to date: within about 6 hours after a new version is published, it is checked, installed and the node restarted. The node has to run as a systemd service of its own. To leave this out, put `"node_update": false` into `rig.json`. If the miner has connected to an older node, the rig's screen and `keryx-update status` say so.
+- A node on another Linux PC can do the same: copy this folder to it and run `sudo bash install.sh --node` there. There is no automatic way back to an older node, since a new version may convert the node's database.
+- Solo mode has to be authorised once by your wallet, for both miners. The setup shows the key of the rig: paste it into your wallet (card "Authorise a miner") and enter the 128-character code you get back. It is checked at once and kept across miner updates. For another wallet address or a freshly flashed stick you need a new code. Only normal addresses work, not ECDSA or multisig. Tested with a real wallet and node: blocks were accepted. The payout to the wallet is not tested yet. Solo rewards stay locked for 792,000 blocks (about 22 hours), and only the miner in solo mode claims them: do not wipe the rig or leave it in pool mode for good before that.
+- Solo rewards stay locked for a while and can only be claimed with the rig's escrow key. Back up `/var/lib/keryx/miner-state` before you flash the stick again. To restore it on a new rig: copy the files back, run `sudo chown -R keryx:keryx /var/lib/keryx/miner-state` and restart the miner.
+- First Contact tiers: `ultra`, `very-ultra` and `max` mean 48, 80 and 96 GB cards in the First Contact miner, but 80, 96 and 141 GB in older ones; `very-max` (141 GB) is new. If you picked one of these by hand, check it after the miner update, or use `auto`.
+- AI tier `auto` with the official miner: that miner has no auto mode of its own (without a tier flag it never goes above the 16 GB tier), so the OS picks the flag at every miner start: the biggest tier that the cards, the system memory (28 GB for `ultra`, 124 GB for `very-max`) and the free space allow. The flag is in the `starting official miner` line of the miner log. Tested with simulated cards only.
+- Whether the Suprnova fork accepts `very-max` is not known yet.
 - NVIDIA only (the Keryx miner is CUDA). AMD cards are not supported.
-- The official miner (0.6.3 and newer) needs NVIDIA driver 595 or newer. If Ubuntu's recommended driver is older, `keryx-update` logs a warning; not tested on real rigs yet.
-- Not tested yet with the real official miner on a GPU: the exact folder layout inside its zip and the stats API. The OS finds the `keryx-miner` binary in the zip by itself.
+- The official miner (0.6.3 and newer) refuses NVIDIA drivers older than 595. The setup page, the rig's screen and `keryx-update status` say so, and an older miner that still works is kept. **GTX 10, Titan V, Tesla P and Tesla V100 cards** have no such driver (their last one is the 580): the setup recommends the Suprnova miner for them. One such card is enough, because all cards of a rig share one driver. Not tested on real rigs yet.
+- The rig keeps the running miner and the one before it. If there is not enough space for a new one, nothing is downloaded and the rig's screen says how much is missing.
+- The official miner 0.6.5 was tested on one card (RTX 2000 Ada, 16 GB, tier `light`), solo and in a pool, in a container without systemd. Other cards and tiers, and rigs with several cards, are not tested yet. In a pool its own counter of accepted blocks stays at 0: the shares are in the miner log.
 - Farm control: tested with simulated cards only. Power limit, clock locking and fans on real cards are not tested yet.
 - Firewall: never forward ports 80, 4443, 8443 or 8501 in your router.
 
@@ -147,6 +185,8 @@ What a rig trusts, and why:
 | What | Where from | How it is checked | Runs as |
 |---|---|---|---|
 | OS tools, services, miner profile | this repository's releases | Ed25519 signature with the maintainer's offline key (`/etc/keryx/release-signing.pub`), version must be newer | root |
+| AI models (official miner) | Keryx Labs' mirror on Hugging Face, a fixed revision | SHA-256 from the signed miner profile, then the miner's own check | user `keryx` |
+| USB image (you, before flashing) | this repository's releases, built by GitHub | Ed25519 signature of its `.sha256` file with the same offline key, see [Check the image](#check-the-image-optional) | – |
 | Miner | the miner's own GitHub release (Keryx Labs or Suprnova) | SHA-256 published with that release | user `keryx` |
 | Commands from your PC (farm control) | a PC you paired with the code from the rig's screen | TLS 1.3, Ed25519 signature of every command with that PC's key, growing counter, fixed command list, limits per card | root (`keryx-control`) |
 | Node Sentinel | Sentinel's GitHub release | Ed25519 signature of its `SHA256SUMS` with the same offline key, version must be newer | user `keryx-dash` (cannot read the escrow key, never root) |
@@ -168,7 +208,8 @@ What a rig trusts, and why:
 | `/opt/keryx/miner/versions/<ver>` | installed miner versions; `current` points to the active one |
 | `/opt/keryx/sentinel` | Node Sentinel |
 | `/var/lib/keryx/models` | AI models (they survive miner updates) |
-| `/var/lib/keryx/miner-state` | the official miner's escrow key and state (only the miner user can read it) |
+| `/var/lib/keryx/miner-state` | the miner's escrow key, authorisation and state for solo mining (only the miner user can read it; back it up) |
+| `/var/lib/keryx/miner-home` | what else the miner keeps (its IPFS data) |
 | `/etc/keryx/release-signing.pub` | the key OS updates must be signed with (never replaced by an update) |
 | `/var/lib/keryx/logs` | logs, rotated daily |
 | `/etc/keryx/control` | farm control: the rig's TLS certificate and key, paired PCs, pairing code (root only) |
@@ -193,14 +234,15 @@ What a rig trusts, and why:
 - `tools/sign-release.py` – signs a release on the maintainer's own computer
 - `systemd/` – the services and the update timer
 - `image/build-image.sh` – builds the USB image
-- `tests/` – tests (`python3 -m unittest discover -s tests`)
+- `tests/` – tests (`python3 -m unittest discover -s tests`), run by GitHub for every push and pull request
+- `pyproject.toml` – settings of the code checks, also run by GitHub: `pip install ruff==0.17.8 mypy==2.5.0`, then `ruff check .` and `mypy`. They are only for working on the code, a rig does not need them
 
 </details>
 
 <details>
 <summary><b>Building the image</b></summary>
 
-`sudo bash image/build-image.sh <version>` on Ubuntu (needs `debootstrap gdisk dosfstools mtools xz-utils zerofree`). Node Sentinel is taken from its latest signed release (the build stops if the signature is missing or wrong). GitHub Actions (`.github/workflows/build-image.yml`) does it whenever a release is published and attaches the image to it. A test build without a release: Actions → Build Mining OS image → Run workflow.
+`sudo bash image/build-image.sh <version>` on Ubuntu (needs `debootstrap gdisk dosfstools mtools xz-utils zerofree`). Node Sentinel is taken from its latest signed release (the build stops if the signature is missing or wrong). GitHub Actions (`.github/workflows/build-image.yml`) does it whenever a release is published and attaches the image to it. A test build without a release: Actions → Build Mining OS image → Run workflow. Such a build does not update its OS tools by itself; `sudo keryx-update os` replaces them with the last release.
 
 </details>
 
@@ -217,6 +259,8 @@ For every release:
 2. On GitHub create a **Release** with the tag `v0.2.1`. GitHub builds the USB image and attaches it.
 3. On your computer: `python tools/sign-release.py sign v0.2.1` (uses your git checkout if there is one, otherwise downloads the tag from GitHub).
 4. Upload the two files from `dist/` (`keryx-mining-os-tools-0.2.1.tar.gz` and `.sig`) to that release.
+
+5. When GitHub has attached the image: `python tools/sign-release.py image v0.2.1`, and upload `dist/keryx-mining-os-0.2.1.img.xz.sha256.sig`. The tool downloads the image and signs the checksum it calculated itself. The signature proves that the image was not changed after you signed it. It cannot prove what GitHub built into it, so check first that the build in the Actions tab ran from your tag, or build the image yourself and sign that file.
 
 Until step 4 is done, rigs simply wait. A package that is not signed with the right key, is changed, or is older than what a rig has, is refused.
 

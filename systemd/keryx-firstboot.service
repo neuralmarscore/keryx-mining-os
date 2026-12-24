@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/opt/keryx/bin/keryx-firstboot
-TimeoutStartSec=45min
+TimeoutStartSec=2h
 StandardOutput=journal+console
 
 [Install]

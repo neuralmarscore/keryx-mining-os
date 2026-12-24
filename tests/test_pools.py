@@ -22,14 +22,14 @@ shutil.copy(os.path.join(BIN, "miner-profile.json"), k.LOCAL_PROFILE)
 _ld = importlib.machinery.SourceFileLoader("keryx_web", os.path.join(BIN, "keryx-web"))
 web = importlib.util.module_from_spec(importlib.util.spec_from_loader("keryx_web", _ld))
 _ld.exec_module(web)
-WALLET = "keryx:" + "q" * 60
+WALLET = "keryx:qp8n2k7uklxq4aegau7vawtptkgxsja4kt99lpv6krctwpq8tpc65uyeddvzr"      # of the test key 11…11
 
 
 class Pools(unittest.TestCase):
     def test_profile_lists_seven_pools(self):
         p = k.pools()
         self.assertEqual(len({n.split(" ")[0] for n, *_ in p}), 7)   # NeuroPool has a second entry for its holder reward ports
-        for name, fee, web_url, _, servers in p:
+        for name, _fee, web_url, _, servers in p:
             self.assertTrue(web_url.startswith("https://"), name)
             for _, url in servers:
                 self.assertTrue(url.startswith(("stratum+tcp://", "stratum+ssl://")), url)

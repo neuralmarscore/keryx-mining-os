@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """keryx-console: the status screen on the rig's own monitor (tty1). Shows the setup QR code until the rig is set up,
 then a small live status. Login for maintenance stays on the other consoles (Ctrl+Alt+F2)."""
-import json
 import os
 import subprocess
 import sys
 import time
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import keryxos as k  # noqa: E402
@@ -19,7 +17,6 @@ LOGO = r"""
     \   /   | . \ | |___|  _ < | |  /  \     headless · powered by Node Sentinel
      '-'    |_|\_\|_____|_| \_\|_| /_/\_\
 """
-_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def qr(text):
@@ -34,10 +31,8 @@ def active(unit):
 
 
 def hashrate():
-    try:
-        api = k.miner_profile()[1].get("api") or "http://127.0.0.1:4067/stats"
-        d = json.loads(_LOCAL.open(api, timeout=2).read().decode())
-    except Exception:
+    d = k.miner_stats()
+    if not isinstance(d, dict):
         return None
     if isinstance(d.get("total_hashrate_hs"), (int, float)):            # official miner
         return f"{d['total_hashrate_hs'] / 1e6:.2f} MH/s"
@@ -73,7 +68,7 @@ def screen():
     fb = open(k.VAR + "/firstboot-status").read().strip() if os.path.exists(k.VAR + "/firstboot-status") else ""
     if fb:
         out.append(f"  {P}●{R} First start: {fb}")
-    if not rig.get("wallet"):
+    if not k.setup_done():
         code = open(k.VAR + "/setup-code").read().strip() if os.path.exists(k.VAR + "/setup-code") else "------"
         url = f"http://{ip}/?pin={code}"
         out += ["", f"  {B}FIRST START{R}  scan with your phone, or open {G}{B}http://{ip}{R} on any PC in your home network",
@@ -81,7 +76,11 @@ def screen():
     else:
         miner = active("keryx-miner")
         hr = hashrate() if miner else None
-        out.append(f"  {ok(miner)} Miner     {st.get('miner_kind', '')} {st.get('miner_version', '-')}  " + (f"{hr}" if hr is not None else ("starting / loading AI model" if miner else "stopped")))
+        doing = hr if hr is not None else "starting / loading AI model" if miner else "stopped"
+        out.append(f"  {ok(miner)} Miner     {st.get('miner_kind', '')} {st.get('miner_version', '-')}  {doing}")
+        text = k.start_problem() or k.rig_note()
+        if text:
+            out.append(f"  {P}!{R} {text}")
         out.append(f"  {ok(active('keryx-sentinel'))} Sentinel  {G}{B}{k.sentinel_url(ip)}{R}")
         out.append(f"  {ok(active('keryx-control'))} Control   {ip}:4443  pairing code {G}{B}{pairing_code()}{R}  {D}(new every 10 min){R}")
         up = k.load_json(k.UPDATE_FILE)

@@ -12,6 +12,12 @@ For every release (after the tag exists, e.g. v0.2.0, and VERSION in that tag sa
     python sign-release.py sign v0.2.0
     -> dist/keryx-mining-os-tools-0.2.0.tar.gz and .tar.gz.sig: upload both files to the GitHub release.
 
+And for the USB image of that release (after GitHub has built and attached it, about 20 minutes later):
+    python sign-release.py image v0.2.0
+    -> dist/keryx-mining-os-0.2.0.img.xz.sha256.sig: upload this file to the same release.
+       It downloads the image once to check it. If you built the image yourself, name the file instead:
+    python sign-release.py image v0.2.0 keryx-mining-os-0.2.0.img.xz
+
 For every Node Sentinel release (after GitHub has attached the Windows and Linux zips to it, e.g. v0.27.0):
     python sign-release.py sentinel v0.27.0
     -> dist/sentinel-0.27.0/: upload all three files (SHA256SUMS, SHA256SUMS.sig, keryx-node-sentinel-0.27.0.tar.gz)
@@ -71,6 +77,13 @@ def keygen():
     print(f"Public key (upload this one to the repository folder bin/): {PUB_COPY}")
 
 
+def _text(tar, member):
+    f = tar.extractfile(member)
+    if f is None:
+        sys.exit(f"{member.name} is not a normal file")
+    return f.read().decode()
+
+
 def _package(tag, ver, out):
     """The tagged source as a .tar.gz: from the local git checkout if there is one, else downloaded from GitHub."""
     try:
@@ -85,10 +98,10 @@ def _package(tag, ver, out):
     data = urllib.request.urlopen(url, timeout=120).read()
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
         names = [m for m in t.getmembers() if m.name.count("/") == 1 and m.name.endswith("/VERSION")]
-        inner = t.extractfile(names[0]).read().decode().strip() if names else ""
+        version = _text(t, names[0]).strip() if names else ""
     with open(out, "wb") as f:
         f.write(data)
-    return inner
+    return version
 
 
 def sign(tag):
@@ -125,6 +138,46 @@ def _download(url, what):
         return r.read()
 
 
+def _sha256(stream):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def sign_image(tag, local=None):
+    """Signs the checksum file of the USB image, so that everybody can check a downloaded image before flashing it.
+    The checksum is always made here from the image itself, never just taken over from GitHub."""
+    ver = tag[1:] if tag[:1] in "vV" else tag
+    name = f"keryx-mining-os-{ver}.img.xz"
+    if local:
+        with open(local, "rb") as f:
+            sha = _sha256(f)
+    else:
+        rel = json.loads(_download(f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}", f"release {tag}"))
+        assets = {a["name"]: a for a in rel.get("assets", [])}
+        missing = [n for n in (name, name + ".sha256") if n not in assets]
+        if missing:
+            sys.exit(f"The release {tag} has no {', '.join(missing)} yet. Wait until GitHub has built the image "
+                     "(Actions tab, 'Build Mining OS image'), then run this again.")
+        listed = _download(assets[name + ".sha256"]["browser_download_url"], name + ".sha256").decode()
+        print(f"Downloading {name} to check it ({assets[name].get('size', 0) / 1e6:.0f} MB) ...")
+        req = urllib.request.Request(assets[name]["browser_download_url"], headers={"User-Agent": "keryx-sign-release"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            sha = _sha256(r)
+        if listed.split() != [sha, name]:
+            sys.exit(f"{name} does not match its .sha256 file. Do NOT sign it. Try again, and if it stays like this, "
+                     "find out who changed the release.")
+    out = os.path.join(os.getcwd(), "dist", name + ".sha256")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{sha}  {name}\n")
+    _sign_file(out)
+    print(f"Signed. Upload to the GitHub release {tag}:\n  {out}.sig")
+    if local:
+        print(f"  {out}\n  {local}\n(replace the image and the .sha256 file that are there)")
+
+
 def sign_sentinel(tag):
     """Signs a Node Sentinel release: a checksum list (SHA256SUMS) of its Windows/Linux zips and of its source,
     plus the source itself as a fixed file (the Mining OS installs Sentinel from it)."""
@@ -148,7 +201,7 @@ def sign_sentinel(tag):
     src = _download(f"https://codeload.github.com/{SENTINEL_REPO}/tar.gz/refs/tags/{tag}", f"source of {tag}")
     with tarfile.open(fileobj=io.BytesIO(src)) as t:
         core = [m for m in t.getmembers() if m.name.count("/") == 2 and m.name.endswith("/sentinel/core.py")]
-        text = t.extractfile(core[0]).read().decode() if core else ""
+        text = _text(t, core[0]) if core else ""
     m = re.search(r'^APP_VERSION = "([^"]+)"', text, re.M)
     if not m or m.group(1) != ver:
         sys.exit(f"APP_VERSION in {tag} says {m.group(1) if m else '?'!r}, expected {ver!r}. Fix it, then tag again.")
@@ -170,6 +223,8 @@ if __name__ == "__main__":
         keygen()
     elif len(sys.argv) >= 3 and sys.argv[1] == "sign":
         sign(sys.argv[2])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "image":
+        sign_image(*sys.argv[2:4])
     elif len(sys.argv) >= 3 and sys.argv[1] == "sentinel":
         sign_sentinel(sys.argv[2])
     else:

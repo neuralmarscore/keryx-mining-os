@@ -78,8 +78,10 @@ cat > "$MNT/etc/dpkg/dpkg.cfg.d/keryx-firmware" <<'FW'
 path-exclude=/lib/firmware/*
 path-exclude=/usr/lib/firmware/*
 FW
+# nvidia/<version>: comes with the NVIDIA driver at the first start (GSP firmware), the open driver needs it. The
+# folders with letters (nvidia/ga102 ...) are for nouveau and stay out.
 for d in amdgpu i915 xe radeon rtl_nic rtlwifi rtw88 rtw89 iwlwifi intel mediatek bnx2 bnx2x tigon e100 \
-         amd-ucode intel-ucode amd regulatory.db; do
+         amd-ucode intel-ucode amd regulatory.db 'nvidia/[0-9]'; do
   printf 'path-include=/lib/firmware/%s*\npath-include=/usr/lib/firmware/%s*\n' "$d" "$d" >> "$MNT/etc/dpkg/dpkg.cfg.d/keryx-firmware"
 done
 # nouveau would take over the screen before the NVIDIA driver is installed (and fail on new cards without firmware)
@@ -95,7 +97,7 @@ apt-get install -y -qq --no-install-recommends \
   systemd-resolved netplan.io udev kmod iproute2 iputils-ping openssh-server sudo less nano \
   python3 python3-venv python3-pip qrencode curl ca-certificates ubuntu-drivers-common pciutils \
   gdisk cloud-guest-utils e2fsprogs parted dosfstools logrotate unattended-upgrades \
-  console-setup kbd locales tzdata dbus >/dev/null
+  systemd-timesyncd console-setup kbd locales tzdata dbus >/dev/null
 locale-gen en_US.UTF-8 >/dev/null
 apt-get clean
 EOF
@@ -165,10 +167,11 @@ SV=$(grep -oP '^APP_VERSION = "\K[^"]+' "$SDIR/sentinel/core.py" || echo "$VER")
 printf '{"sentinel_version": "%s", "os_image": "%s", "os_version": "%s"}\n' "$SV" "$VER" "$VER" > "$MNT/var/lib/keryx/os-state.json"
 echo "$VER" > "$MNT/etc/keryx/os-version"
 touch "$MNT/var/lib/keryx/logs/keryx-miner.log"
-chroot "$MNT" chown -R keryx:keryx /var/lib/keryx
+# the folder itself and the logs belong to root, else the miner could make root write to other files through links
+chroot "$MNT" chown -R keryx:keryx /var/lib/keryx/models
 chroot "$MNT" /opt/keryx/bin/keryx-update migrate >/dev/null 2>&1 || echo "   ! migrate step failed"
 chroot "$MNT" systemctl mask getty@tty1.service autovt@tty1.service >/dev/null 2>&1
-chroot "$MNT" /bin/bash -c 'systemctl enable keryx-firstboot keryx-console keryx-web keryx-control keryx-sentinel keryx-miner keryx-update.timer systemd-networkd systemd-resolved >/dev/null 2>&1'
+chroot "$MNT" /bin/bash -c 'systemctl enable keryx-firstboot keryx-console keryx-web keryx-control keryx-sentinel keryx-miner keryx-update.timer systemd-networkd systemd-resolved systemd-timesyncd >/dev/null 2>&1'
 ln -sf ../run/systemd/resolve/stub-resolv.conf "$MNT/etc/resolv.conf"
 
 echo "==> boot loader"

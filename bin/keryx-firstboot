@@ -1,50 +1,74 @@
 #!/usr/bin/env bash
-# keryx-firstboot: runs once on the first start of a freshly flashed Keryx Mining OS stick.
-#  1. grow the system partition to the full size of the stick
-#  2. give this rig its own identity (machine id, host name, SSH keys)
-#  3. install the NVIDIA driver from Ubuntu's archive (not bundled in the image) and reboot once
+# keryx-firstboot: prepares a freshly flashed Keryx Mining OS stick.
+#  1. grow the system partition to the full size of the stick (once)
+#  2. give this rig its own identity: machine id, host name, SSH keys (once)
+#  3. install the NVIDIA driver from Ubuntu's archive (not bundled in the image) and reboot. Every start looks whether
+#     that is needed: the download may have failed, or the first card was plugged in later.
 # Progress is shown on the rig's screen by keryx-console.
 set -u
-STATUS=/var/lib/keryx/firstboot-status
-DONE=/var/lib/keryx/firstboot-done
+R="${KERYX_ROOT:-}"            # only set by the tests, to run everything inside a temp folder
+VAR="$R/var/lib/keryx"
+STATUS="$VAR/firstboot-status"
+DONE="$VAR/firstboot-done"     # steps 1 and 2 are done
+LOG="$VAR/logs/driver-install.log"
 say() { echo "$*" > "$STATUS"; echo "[keryx-firstboot] $*"; }
-[ -f "$DONE" ] && { rm -f "$STATUS"; exit 0; }
 
-# 1. full stick size
-ROOTSRC=$(findmnt -no SOURCE /)
-DISK=/dev/$(lsblk -no PKNAME "$ROOTSRC")
-PARTNUM=$(cat "/sys/class/block/$(basename "$ROOTSRC")/partition" 2>/dev/null || echo 3)
-if [ ! -f /var/lib/keryx/firstboot-grown ]; then
-  say "using the full size of the USB stick"
-  sgdisk -e "$DISK" >/dev/null 2>&1 || true            # move the backup GPT to the real end of the stick
-  growpart "$DISK" "$PARTNUM" >/dev/null 2>&1 || true
-  resize2fs "$ROOTSRC" >/dev/null 2>&1 || true
-  touch /var/lib/keryx/firstboot-grown
-fi
+if [ ! -f "$DONE" ]; then
+  # 1. full stick size
+  if [ ! -f "$VAR/firstboot-grown" ]; then
+    say "using the full size of the USB stick"
+    ROOTSRC=$(findmnt -no SOURCE /)
+    DISK=/dev/$(lsblk -no PKNAME "$ROOTSRC")
+    PARTNUM=$(cat "$R/sys/class/block/$(basename "$ROOTSRC")/partition" 2>/dev/null || echo 3)
+    sgdisk -e "$DISK" >/dev/null 2>&1 || true            # move the backup GPT to the real end of the stick
+    growpart "$DISK" "$PARTNUM" >/dev/null 2>&1 || true
+    resize2fs "$ROOTSRC" >/dev/null 2>&1 || true
+    touch "$VAR/firstboot-grown"
+  fi
 
-# 2. identity
-if [ ! -f /var/lib/keryx/firstboot-identity ]; then
-  say "creating this rig's identity"
-  rm -f /etc/machine-id /var/lib/dbus/machine-id
-  systemd-machine-id-setup >/dev/null
-  NAME="keryx-rig-$(head -c2 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  hostnamectl set-hostname "$NAME" 2>/dev/null || echo "$NAME" > /etc/hostname
-  sed -i "s/^127.0.1.1.*/127.0.1.1 $NAME/" /etc/hosts
-  rm -f /etc/ssh/ssh_host_*; ssh-keygen -A >/dev/null 2>&1 || true
-  touch /var/lib/keryx/firstboot-identity
+  # 2. identity
+  if [ ! -f "$VAR/firstboot-identity" ]; then
+    say "creating this rig's identity"
+    rm -f "$R/etc/machine-id" "$R/var/lib/dbus/machine-id"
+    systemd-machine-id-setup >/dev/null
+    NAME="keryx-rig-$(head -c2 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    hostnamectl set-hostname "$NAME" 2>/dev/null || echo "$NAME" > "$R/etc/hostname"
+    sed -i "s/^127.0.1.1.*/127.0.1.1 $NAME/" "$R/etc/hosts"
+    rm -f "$R"/etc/ssh/ssh_host_*; ssh-keygen -A >/dev/null 2>&1 || true
+    touch "$VAR/firstboot-identity"
+  fi
+  touch "$DONE"
 fi
 
 # 3. NVIDIA driver
-if lspci 2>/dev/null | grep -qi 'vga.*nvidia\|3d.*nvidia' && ! nvidia-smi >/dev/null 2>&1; then
-  say "waiting for the network to install the NVIDIA driver"
-  for i in $(seq 60); do curl -fsI https://archive.ubuntu.com >/dev/null 2>&1 && break; sleep 5; done
-  say "installing the NVIDIA driver (5-15 minutes, the rig restarts by itself)"
-  apt-get update -qq
-  if ubuntu-drivers install >/var/lib/keryx/logs/driver-install.log 2>&1; then
-    touch "$DONE"; say "driver installed, restarting"
-    sleep 3; systemctl reboot; exit 0
-  fi
-  say "driver install failed, see /var/lib/keryx/logs/driver-install.log"
+has_card() { lspci 2>/dev/null | grep -qi 'vga.*nvidia\|3d.*nvidia'; }
+works() { nvidia-smi >/dev/null 2>&1; }
+# "ubuntu-drivers install" also reports success when nothing could be downloaded, so look at what is really there
+installed() {
+  dpkg-query -W -f '${Package} ${db:Status-Status}\n' 'nvidia-driver-*' 2>/dev/null | grep -q ' installed$' \
+    && find "$R/lib/modules/" -name 'nvidia.ko*' 2>/dev/null | grep -q .
+}
+if ! has_card || works; then rm -f "$STATUS"; exit 0; fi
+if installed; then                                       # right after the start it may need a moment. No reboot here: it could go on forever
+  for _ in $(seq 10); do sleep 3; works && { rm -f "$STATUS"; exit 0; }; done
+  say "the NVIDIA driver is installed, but no card answers. Restart the rig; if that does not help, check the cards and their power cables"
   exit 1
 fi
-touch "$DONE"; rm -f "$STATUS"
+# The setup page holds this lock while it formats a disk or installs, and does not start that while we hold it: the
+# restart below must not hit it. Kept until the rig goes down.
+exec 9>"$R/run/keryx-setup.lock"
+flock -n 9 || { say "waiting for the setup to finish, then the NVIDIA driver is installed"; flock 9; }
+for try in 1 2 3; do
+  say "waiting for the network to install the NVIDIA driver"
+  # https also needs the right time: with an empty mainboard battery this waits until systemd-timesyncd has set the clock
+  for _ in $(seq 60); do curl -fsI https://archive.ubuntu.com >/dev/null 2>&1 && break; sleep 5; done
+  say "installing the NVIDIA driver (5-15 minutes, the rig restarts by itself)"
+  { echo "== try $try"; apt-get update -qq; ubuntu-drivers install; } >>"$LOG" 2>&1 9>&-
+  if installed; then
+    say "driver installed, restarting"
+    sleep 3; systemctl reboot; sleep 60; exit 0
+  fi
+  [ "$try" = 3 ] || { say "the NVIDIA driver could not be installed, trying again in a minute"; sleep 60; }
+done
+say "driver install failed. Check the network and restart the rig to try again (details: /var/lib/keryx/logs/driver-install.log)"
+exit 1

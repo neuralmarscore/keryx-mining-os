@@ -590,7 +590,7 @@ def report_md(r):
         sens = r["gpu_sensors"]
         for i, g in enumerate(r["hashrate_per_gpu"]):
             def sv(key):
-                d = sens.get(key, {}).get(str(i))
+                d = sens.get(key, {}).get(str(i))  # noqa: B023  (called at once, below)
                 return None if not d else d["avg"]
             L.append(f"| {i} | {f((g or {}).get('avg'))} | {f((g or {}).get('stability_pct'), ' %')} | {f(sv('temperature.gpu'), '', 0)} | "
                      f"{f(sv('power.draw'), '', 0)} | {f(sv('clocks.sm'), '', 0)} | {f(sv('utilization.gpu'), '', 0)} |")
@@ -602,7 +602,6 @@ def report_md(r):
 
 def compare(paths):
     rs = [json.load(open(p)) for p in paths]
-    base = rs[0]
 
     def row(name, get, unit="", nd=2, better="high"):
         vals = [get(r) for r in rs]

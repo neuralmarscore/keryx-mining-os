@@ -1,0 +1,46 @@
+# Runs the tests, a syntax check of all scripts and the code checks (ruff, mypy) for every push and pull request.
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  code:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ruff and mypy              # fixed versions, so that a new one does not suddenly find fault with old code
+        run: python3 -m venv /tmp/lint && /tmp/lint/bin/pip install -q ruff==0.17.8 mypy==2.5.0
+      - name: ruff (mistakes in the code)
+        run: /tmp/lint/bin/ruff check --output-format github .
+      - name: mypy (types)
+        if: always()
+        run: /tmp/lint/bin/mypy
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]   # install.sh supports both, with their own Python
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package for the signing tool
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
+      - name: Syntax of all scripts
+        run: |
+          for f in bin/keryx-* bin/*.py image/* tools/*.py tools/*/*.py install.sh uninstall.sh; do
+            case "$(head -n 1 "$f")" in
+              *python3*) /usr/bin/python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' "$f" ;;
+              *bash*)    bash -n "$f" ;;
+              *bin/sh*)  sh -n "$f" ;;
+            esac || { echo "::error file=$f::syntax error"; exit 1; }
+          done
+      - name: Unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v

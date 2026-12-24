@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for updates of the Keryx node every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

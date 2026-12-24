@@ -1,0 +1,9 @@
+# Only for a PC that runs the Keryx node but is not a rig (install.sh --node). On a rig keryx-update.service does this too.
+[Unit]
+Description=Update the Keryx node of this PC
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/keryx/bin/keryx-update node

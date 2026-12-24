@@ -21,8 +21,10 @@ jobs:
       - name: Build image
         env:
           GITHUB_TOKEN: ${{ github.token }}   # read-only API calls (Sentinel release lookup) without the shared rate limit
+          TAG: ${{ github.event.release.tag_name }}
+          RUN: ${{ github.run_number }}
         run: |
-          VER="${{ github.event.release.tag_name || format('test-{0}', github.run_number) }}"
+          VER="${TAG:-test-$RUN}"
           sudo --preserve-env=GITHUB_TOKEN bash image/build-image.sh "${VER#v}" "$PWD/dist"
           sudo chown -R "$(id -u)" dist
       - name: Keep the image as a workflow artifact (test builds)
@@ -35,6 +37,7 @@ jobs:
           compression-level: 0
       - name: Attach to the release
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/keryx-mining-os-*
+        env:                                  # GitHub's own tool: no action of somebody else gets write access
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/keryx-mining-os-* --clobber --repo "$GITHUB_REPOSITORY"

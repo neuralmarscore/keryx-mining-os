@@ -10,6 +10,9 @@
       "checksums_asset": "",
       "start": "keryx-miner",
       "min_driver": 595,
+      "refuses_driver_below": 595,
+      "refuses_driver_since": "0.6.3",
+      "update_gb": 3,
       "args": [
         "-s",
         "{server}",
@@ -25,6 +28,10 @@
         "127.0.0.1",
         "--stats-port",
         "4067"
+      ],
+      "solo_args": [
+        "--escrow-cert-file",
+        "{state}/escrow.cert"
       ],
       "tier_flags": {
         "auto": [],
@@ -54,6 +61,50 @@
           "--very-max"
         ]
       },
+      "models_url": "https://huggingface.co/datasets/Keryx-Labs/models/resolve/253de145fd617f2211b1ef798267659d0f4cf847/",
+      "models": {
+        "Kev-4B": [
+          {"file": "Kev-4B.zip", "size": 4483802094, "sha256": "160ecfd010bd1ba67b3a717874aecf01bffdbdff766a9ca3ac39c14c6d836ad5"}
+        ],
+        "GLiDE-9B-Q8_0": [
+          {"file": "GLiDE-9B-Q8_0.zip", "size": 9527505208, "sha256": "4dd2e579f5504c66dd306f513f9cb46b09d1224c1e3fdcb622a6935ff2b3a0c1"}
+        ],
+        "Gemma-4-26B-A4B-IQ3_M": [
+          {"file": "Gemma-4-26B-A4B-IQ3_M.zip", "size": 12392560088, "sha256": "590bd49249a89c9f0cea3edd097c2c9e54b0a0cb1acacdf05f2dc04afa4d6e3b"}
+        ],
+        "Cerno-27B": [
+          {"file": "Cerno-27B.zip", "size": 16547401264, "sha256": "d8976f1eebd1bbdb873887dcb9544187d97f216dd2dbd3018368c011c92da3ee"}
+        ],
+        "Inkling-2-Mini-Q6_K": [
+          {"file": "Inkling-2-Mini-Q6_K.zip", "size": 23787473388, "sha256": "db6f04795f815a341609f20b31a1582680f438463ce9dda0560fd327f3e2fa88"}
+        ],
+        "Qwen4-35B-A3B": [
+          {"file": "Qwen4-35B-A3B.zip", "size": 59979715638, "sha256": "ac2b064e705639f1fc12fdbe216f4fabd99147e590ce60903ba0ef6f637e27d8"}
+        ],
+        "Ling-3.2-air": [
+          {"file": "Ling-3.2-air.zip", "size": 70782267378, "sha256": "60f11e27f12e4b6eac1a623c9b3d2efd256309d47c54e4a422ac6844faab4ead"}
+        ],
+        "GLM-5.3-Flash": [
+          {"file": "GLM-5.3-Flash.zip", "size": 96875144760, "sha256": "d1c1fc320d6b630fd30a036422f016bdcc8a51c14079bb7bd552c794dd767e5a"}
+        ],
+        "Gemma-4-26B-A4B": [
+          {"file": "Gemma-4-26B-A4B.zip", "size": 13917722692, "sha256": "5450882a246fef09ab17f5e6e38176da2d1eb3f2dc09de2260a3772430fe5368"}
+        ],
+        "Inkling-2-Mini": [
+          {"file": "Inkling-2-Mini.zip", "size": 19073600094, "sha256": "c74ad7f9444afb6bf57494f0707a5884dadd78a8e2b857de0bf1576587fb8800"}
+        ],
+        "Qwen3.8-27B-TURBO-Q8_0": [
+          {"file": "Qwen3.8-27B-TURBO-Q8_0.zip", "size": 29787700494, "sha256": "dcfb3aa44f8537e220b25f05b3924856b4ff0b9979bb1627c7d0f48e9cf4559b"}
+        ],
+        "DeepSeek-V4.1-Flash-1214": [
+          {"file": "DeepSeek-V4.1-Flash-1214/model.gguf", "size": 138065458528, "sha256": "562c004ac59d695bf38da704f9e4c2bdf74fbf271f512b10a6feaecd398fb75f"},
+          {"file": "DeepSeek-V4.1-Flash-1214/engram.gguf", "size": 110595290592, "sha256": "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93"}
+        ],
+        "DeepSeek-V4.1-Flash": [
+          {"file": "DeepSeek-V4.1-Flash/model.gguf", "size": 138407721728, "sha256": "cb1c00181daf2b09df6cfcaadcd45670cf7db9eccccda5434847cd891e8ae3fd"},
+          {"file": "DeepSeek-V4.1-Flash/engram.gguf", "size": 110595290816, "sha256": "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3"}
+        ]
+      },
       "pool_default": "stratum+tcp://krx.suprnova.cc:4401",
       "solo_default": "grpc://127.0.0.1:22110",
       "api": "http://127.0.0.1:4067/v1/miner/stats",
@@ -69,6 +120,8 @@
       "start": "run.sh",
       "legacy_below_compute": 7.5,
       "min_driver": 570,
+      "update_gb": 4,
+      "update_gb_legacy": 6.5,
       "args": [
         "-a",
         "{address}",
@@ -82,12 +135,24 @@
         "127.0.0.1:4067",
         "--no-tui"
       ],
+      "solo_args": [
+        "--escrow-key-file",
+        "{state}/escrow.key",
+        "--escrow-cert-file",
+        "{state}/escrow.cert",
+        "--escrow-state-file",
+        "{state}/escrow_state.json"
+      ],
       "pool_default": "stratum+tcp://krx.suprnova.cc:4401",
       "solo_default": "grpc://127.0.0.1:22110",
       "api": "http://127.0.0.1:4067/stats",
       "healthy_after_seconds": 90,
       "stop_signal": "SIGINT"
     }
+  },
+  "node": {
+    "repo": "Keryx-Labs/keryx-node",
+    "asset": "keryx-node-{tag}-linux-amd64.zip"
   },
   "sentinel": {
     "repo": "neuralmarscore/keryx-node-sentinel",

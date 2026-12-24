@@ -12,6 +12,9 @@ How it is kept safe:
   * Only a fixed list of commands exists, no shell. Every value is checked against what the card allows.
   * New overclocks run on trial: unless they are confirmed within the trial time they are undone, also when the
     miner stops or a card gets too hot. After a restart they come back only once the miner runs again.
+  * Settings belong to the card (its UUID), not to its slot: they follow a card that is moved, and another card in the
+    same slot does not get them. A confirmed fan speed or raised power limit is taken back if the card stays too hot.
+  * Few connections at a time, each with a time limit: one device in the network cannot block the rig's farm control.
 
     keryx-control serve           the service (keryx-control.service)
     keryx-control code            show the pairing code and this rig's fingerprint
@@ -24,6 +27,7 @@ Watchdog (on by default, set in Sentinel): restarts a miner that hashed and then
 """
 import base64
 import ctypes
+import fcntl
 import hashlib
 import hmac
 import json
@@ -36,7 +40,7 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import keryxos as k  # noqa: E402
@@ -57,7 +61,10 @@ MAX_PAIR_FAILS = 5
 CODE_LIFETIME = 600                                 # a pairing code is replaced after 10 minutes
 TRIAL_DEFAULT, TRIAL_MIN, TRIAL_MAX = 120, 30, 900
 HOT_C = int(os.environ.get("KERYX_CONTROL_HOT_C", "87"))   # a card at or above this during a trial undoes the trial
+HOT_FOR = 60                                        # seconds at or above HOT_C until confirmed settings are eased
 FAN_MIN_DEFAULT = 30
+MAX_CONN, MAX_CONN_IP = 64, 8                       # open connections: in total, and from one address
+HANDSHAKE_S, REQUEST_S = 10, 20                     # time for the TLS handshake, and to send the request
 READ_OPS = {"status", "log"}
 WRITE_OPS = {"miner_start", "miner_stop", "miner_restart", "reboot", "oc_apply", "oc_confirm", "oc_reset", "unpair_me",
              "watchdog_set"}
@@ -344,6 +351,8 @@ GPU = gpu_backend()
 # --------------------------------------------------------------------------- overclock state
 # oc.json: {"confirmed": {idx: settings}, "trial": {"settings": {...}, "previous": {...}, "until": t, "by": name} or None}
 # settings per card: {"pl": watts, "core": MHz, "mem": MHz, "fan": percent}; a missing key = driver default.
+# idx is the card's number in nvidia-smi, which changes when cards are moved. So "cards" {idx: uuid} remembers which card
+# each number meant, and "away" {uuid: settings} keeps the confirmed settings of cards that are not there now.
 FIELDS = ("pl", "core", "mem", "fan")
 
 
@@ -356,6 +365,40 @@ def oc_state():
 
 def save_oc(d):
     k.save_json(OC_FILE, d, mode=0o600)
+
+
+def card_id(c):
+    return c.get("uuid") or f"slot {c['index']}"
+
+
+def match_cards(d, cards):
+    """Bring the settings in `d` to the numbers that the cards have now. True if something changed."""
+    here = {str(c["index"]): card_id(c) for c in cards}
+    was = d.get("cards")
+    if was == here:
+        return False
+    d["cards"] = here
+    if was is None:                               # from a version that did not remember the cards: take them as they are
+        return True
+    number = {u: i for i, u in here.items()}
+
+    def moved(settings):
+        return {number[was[i]]: s for i, s in (settings or {}).items() if was.get(i) in number}
+    away = {**(d.get("away") or {}), **{was[i]: s for i, s in d["confirmed"].items() if i in was}}
+    d["confirmed"] = {number[u]: s for u, s in away.items() if u in number}
+    d["away"] = {u: s for u, s in away.items() if u not in number}
+    if d.get("trial"):
+        d["trial"].update(settings=moved(d["trial"].get("settings")), previous=moved(d["trial"].get("previous")))
+    return True
+
+
+def oc_for(cards):
+    """The overclock state for the cards as they are plugged in now."""
+    with LOCK:
+        d = oc_state()
+        if match_cards(d, cards):
+            save_oc(d)
+        return d
 
 
 def validate(settings, cards):
@@ -403,7 +446,7 @@ def validate(settings, cards):
 
 def touched(*setting_sets):
     """{idx: {fields}} that any of the given settings changed: only those are put back to the driver default."""
-    out = {}
+    out: dict[str, set] = {}
     for s in setting_sets:
         for i, v in (s or {}).items():
             out.setdefault(str(i), set()).update(v)
@@ -413,20 +456,20 @@ def touched(*setting_sets):
 def apply_settings(full, cards, touch):
     """Bring every card to `full` ({idx: settings}). A field that is not in `full` but was changed before (`touch`)
     goes back to the driver default; a field nobody ever changed is left alone (old cards refuse some resets)."""
+    set_to = {"pl": GPU.set_power, "core": GPU.lock_core, "mem": GPU.lock_mem, "fan": GPU.set_fan}
+    to_default = {"core": GPU.reset_core, "mem": GPU.reset_mem, "fan": GPU.auto_fan}
     errors = []
     for c in cards:
         i, s = c["index"], full.get(str(c["index"]), {})
         was = touch.get(str(i), set())
-        steps = (("pl", lambda: GPU.set_power(i, s["pl"]), lambda: GPU.set_power(i, c["pl_default"]) if c.get("pl_default") else None),
-                 ("core", lambda: GPU.lock_core(i, s["core"]), lambda: GPU.reset_core(i)),
-                 ("mem", lambda: GPU.lock_mem(i, s["mem"]), lambda: GPU.reset_mem(i)),
-                 ("fan", lambda: GPU.set_fan(i, s["fan"]), lambda: GPU.auto_fan(i)))
-        for name, set_fn, reset_fn in steps:
+        for name in FIELDS:
             try:
                 if name in s:
-                    set_fn()
-                elif name in was:
-                    reset_fn()
+                    set_to[name](i, s[name])
+                elif name in was and name != "pl":
+                    to_default[name](i)
+                elif name in was and c.get("pl_default"):        # the power limit has no reset, only a default value
+                    GPU.set_power(i, c["pl_default"])
             except Exception as e:
                 errors.append(f"GPU {i} {name}: {e}")
     return errors
@@ -443,7 +486,7 @@ def start_trial(settings, seconds, who):
     with LOCK:
         cards = GPU.read()
         clean = validate(settings, cards)
-        d = oc_state()
+        d = oc_for(cards)
         if d.get("trial"):                        # a new trial replaces an open one, measured from the same safe base
             previous = d["trial"]["previous"]
         else:
@@ -487,13 +530,15 @@ def revert_trial(reason):
         d = oc_state()
         if not d.get("trial"):
             return False
+        try:
+            cards, errors = GPU.read(), []
+            d = oc_for(cards)
+        except Exception as e:
+            cards, errors = [], [str(e)]
         prev, d_old_trial = d["trial"]["previous"], d["trial"]
         d["trial"] = None
         save_oc(d)
-        try:
-            errors = apply_settings(prev, GPU.read(), touched(prev, d_old_trial["settings"]))
-        except Exception as e:
-            errors = [str(e)]
+        errors += apply_settings(prev, cards, touched(prev, d_old_trial["settings"]))
         if _trial_timer:
             _trial_timer.cancel()
             _trial_timer = None
@@ -506,9 +551,9 @@ def reset_oc():
     """Every card back to the driver defaults (power limit, clocks, fan). Also ends an open trial."""
     global _trial_timer
     with LOCK:
-        d = oc_state()
-        touch = touched(d["confirmed"], *((d["trial"]["settings"], d["trial"]["previous"]) if d.get("trial") else ()))
         cards = GPU.read()
+        d = oc_for(cards)
+        touch = touched(d["confirmed"], *((d["trial"]["settings"], d["trial"]["previous"]) if d.get("trial") else ()))
         for c in cards:                            # power limit and core clock always: those are safe on every card
             touch.setdefault(str(c["index"]), set()).update({"pl", "core"})
         errors = apply_settings({}, cards, touch)
@@ -542,11 +587,69 @@ def watch_trial_once():
     return "ok"
 
 
+_hot: dict = {}                                     # {card: {"since": t, "told": t}} of the cards that are too hot now
+
+
+def eased(s, card):
+    """The settings without what can make this card hotter than the driver's defaults: a fixed fan speed and a raised
+    power limit. Locked clocks and a lowered power limit stay, without them the card would draw more."""
+    raised = s.get("pl") and card.get("pl_default") and s["pl"] > card["pl_default"]
+    return {f: v for f, v in s.items() if not (f == "fan" or f == "pl" and raised)}
+
+
+def watch_heat_once():
+    """One look at the cards with confirmed settings: a fan can fail or the room get warmer long after the trial. A
+    card that stays at HOT_C or above for HOT_FOR seconds gets eased() settings, for good. Returns what was done."""
+    d = oc_state()
+    if d.get("trial") or not d["confirmed"]:       # a trial has its own, stricter watch
+        _hot.clear()
+        return None
+    with LOCK:
+        cards = GPU.read()
+        d = oc_for(cards)
+        if d.get("trial"):
+            return None
+        did = None
+        for c in cards:
+            i, u = str(c["index"]), card_id(c)
+            s = d["confirmed"].get(i)
+            if not s or (c.get("temp") or 0) < HOT_C:
+                _hot.pop(u, None)
+                continue
+            h = _hot.setdefault(u, {"since": now(), "told": 0})
+            if now() - h["since"] < HOT_FOR:
+                continue
+            what = f"GPU {i} stayed at {c['temp']:.0f} °C"
+            keep = eased(s, c)
+            if keep != s:
+                d["confirmed"][i] = keep
+                if not keep:
+                    del d["confirmed"][i]
+                save_oc(d)
+                errors = apply_settings({i: keep}, [c], {i: set(s)})
+                gone = " and ".join({"fan": "fan back to automatic", "pl": "power limit back to default"}[f] for f in ("fan", "pl")
+                                    if f in s and f not in keep)
+                log_event("rig", "oc_revert", {}, not errors, f"{what}: {gone}" + (f" ({'; '.join(errors)})" if errors else ""))
+                k.log(f"keryx-control: {what}: {gone}")
+                h.update(since=now())              # time to cool down before anything is said
+                did = "eased"
+            elif now() - h["told"] >= 3600:
+                h["told"] = now()
+                log_event("rig", "gpu_hot", {}, False, f"{what} without a fixed fan speed or a raised power limit: check its fans, the dust and the air flow")
+                k.log(f"keryx-control: {what}, check its fans")
+                did = did or "told"
+        return did
+
+
 def watcher():
+    n = 0
     while True:
+        n += 1
         try:
             pair_code()                            # keeps the code on the rig's screen fresh
             watch_trial_once()
+            if n % 3 == 0:
+                watch_heat_once()
         except Exception as e:
             k.log(f"keryx-control: trial watch error: {e}")
         time.sleep(5)
@@ -555,12 +658,17 @@ def watcher():
 def restore_after_boot(wait_s=60, poll=5):
     """Confirmed overclocks come back after a (re)start only once the miner has run for `wait_s` without a break.
     A trial that was open when the rig went down is dropped: the safe settings are used."""
-    d = oc_state()
-    if d.get("trial"):
-        d["trial"] = None
-        save_oc(d)
-        log_event("rig", "oc_revert", {}, True, "the rig restarted during a trial")
-    if not d["confirmed"]:
+    with LOCK:
+        try:
+            oc_for(GPU.read())
+        except Exception as e:
+            k.log(f"keryx-control: cards not readable yet: {e}")
+        d = oc_state()
+        if d.get("trial"):
+            d["trial"] = None
+            save_oc(d)
+            log_event("rig", "oc_revert", {}, True, "the rig restarted during a trial")
+    if not d["confirmed"] and not d.get("away"):
         return
     since = None
     while True:
@@ -572,11 +680,12 @@ def restore_after_boot(wait_s=60, poll=5):
             since = None
         time.sleep(poll)
     with LOCK:
-        d = oc_state()
-        if d.get("trial") or not d["confirmed"]:
-            return
         try:
-            errors = apply_settings(d["confirmed"], GPU.read(), touched(d["confirmed"]))
+            cards = GPU.read()
+            d = oc_for(cards)
+            if d.get("trial") or not d["confirmed"]:
+                return
+            errors = apply_settings(d["confirmed"], cards, touched(d["confirmed"]))
         except Exception as e:
             errors = [str(e)]
         log_event("rig", "oc_restore", {}, not errors, "; ".join(errors) or "overclock restored after start")
@@ -587,7 +696,7 @@ def restore_after_boot(wait_s=60, poll=5):
 # miner that exits, so the watchdog restarts one that has hashed since its start and then shows no hashrate for
 # `stall_minutes`. At most `max_restarts_per_hour` times, then it gives up and reports it. A card that falls off the bus
 # (the driver loses it) needs a reboot: at most one per hour and three per day.
-WD = {"hashed": False, "zero_since": None, "started": None, "gpus_seen": None, "gpu_lost_since": None}
+WD: dict[str, Any] = {"hashed": False, "zero_since": None, "started": None, "gpus_seen": None, "gpu_lost_since": None}
 
 
 def wd_config():
@@ -609,7 +718,7 @@ def wd_event(kind, detail):
     ev = {"id": secrets.token_hex(6), "t": round(now()), "kind": kind, "detail": detail}
     d.setdefault("events", []).append(ev)
     wd_save(d=d)
-    log_event("watchdog", kind, {}, kind not in ("gave_up",), detail)
+    log_event("watchdog", kind, {}, kind != "gave_up", detail)
     k.log(f"keryx-control watchdog: {kind}: {detail}")
     return ev
 
@@ -632,23 +741,6 @@ def validate_watchdog(args):
     return cfg
 
 
-def hashrate_of(stats):
-    """Total hashrate in H/s from the miner's stats (official or Suprnova/mmpOS format), None if unknown."""
-    if not isinstance(stats, dict):
-        return None
-    if isinstance(stats.get("total_hashrate_hs"), (int, float)):
-        return float(stats["total_hashrate_hs"])
-    if isinstance(stats.get("hash"), list):
-        try:
-            return sum(float(h or 0) for h in stats["hash"])
-        except (TypeError, ValueError):
-            return None
-    for key in ("hashrate", "total_hashrate", "hs"):
-        if isinstance(stats.get(key), (int, float)):
-            return float(stats[key])
-    return None
-
-
 def miner_started_at():
     if os.environ.get("KERYX_TEST_NO_SYSTEMD") == "1":
         return WD.get("test_started")
@@ -659,6 +751,23 @@ def miner_started_at():
 
 def _recent(events, kind, seconds):
     return [e for e in events if e["kind"] == kind and now() - e["t"] < seconds]
+
+
+def _installing():
+    """True while packages, an update or a setup are being installed: a restart would leave them half done."""
+    try:
+        with open(k.ROOT + "/var/lib/dpkg/lock-frontend", "a") as f:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)            # apt and dpkg use this kind of lock
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    for path in (k.SETUP_LOCK, k.UPDATE_LOCK):
+        lock = k.try_lock(path)
+        if not lock:
+            return True
+        lock.close()
+    return False
 
 
 def watchdog_once(stats_fn=None):
@@ -682,8 +791,10 @@ def watchdog_once(stats_fn=None):
     if n < (WD["gpus_seen"] or 0):
         WD["gpu_lost_since"] = WD["gpu_lost_since"] or now()
         if now() - WD["gpu_lost_since"] >= 300 and cfg["reboot_on_gpu_lost"]:
-            if not _recent(events, "reboot", 3600) and len(_recent(events, "reboot", 86400)) < 3:
-                wd_event("reboot", f"the driver lost a GPU ({n} of {WD['gpus_seen']} cards answer) for 5 minutes")
+            if not _recent(events, "reboot", 3600) and len(_recent(events, "reboot", 86400)) < 3 and not _installing():
+                # Ubuntu's security updates also bring NVIDIA drivers: no card answers after that until a restart
+                wd_event("reboot", "the NVIDIA driver was updated" if k.driver_restart_needed() else
+                         f"the driver lost a GPU ({n} of {WD['gpus_seen']} cards answer) for 5 minutes")
                 WD["gpu_lost_since"] = None
                 threading.Timer(3, lambda: k.systemctl("reboot")).start()
                 return "reboot"
@@ -691,7 +802,7 @@ def watchdog_once(stats_fn=None):
         WD["gpu_lost_since"] = None
     if not active:
         return None
-    hr = hashrate_of((stats_fn or miner_stats)())
+    hr = k.hashrate_of((stats_fn or k.miner_stats)())
     if hr and hr > 0:
         WD.update(hashed=True, zero_since=None)
         return None
@@ -712,9 +823,27 @@ def watchdog_once(stats_fn=None):
     return "restart"
 
 
+def check_new_miner():
+    """A miner that was just installed is on trial (see keryx-update): have it checked once a minute. This runs also
+    with the watchdog switched off."""
+    if k.state().get("trial"):
+        subprocess.run([sys.executable, k.OPT + "/bin/keryx-update", "verify"], timeout=600)
+
+
 def watchdog_loop():
     time.sleep(60)
+    n, node = 0, k.NodeWatch()
     while True:
+        n += 1
+        if n % 2:                                  # every other round = once a minute
+            try:
+                check_new_miner()
+            except Exception as e:
+                k.log(f"keryx-control: check of the new miner failed: {e}")
+            try:
+                node.look()
+            except Exception as e:
+                k.log(f"keryx-control: the version of the node could not be read: {e}")
         try:
             watchdog_once()
         except Exception as e:
@@ -723,30 +852,18 @@ def watchdog_loop():
 
 
 # --------------------------------------------------------------------------- status
-_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def miner_stats():
-    try:
-        api = k.miner_profile()[1].get("api") or "http://127.0.0.1:4067/stats"
-        with _LOCAL.open(api, timeout=3) as r:
-            return json.loads(r.read().decode())
-    except Exception:
-        return None
-
-
 def status():
     st = k.state()
     rig = k.rig()
     try:
         cards, gerr = GPU.read(), ""
+        d = oc_for(cards)
     except Exception as e:
-        cards, gerr = [], str(e)
-    d = oc_state()
+        cards, gerr, d = [], str(e), oc_state()
     return {"rig": rig.get("worker") or socket.gethostname(), "os_version": st.get("os_version"),
             "miner": {"kind": st.get("miner_kind"), "version": st.get("miner_version"),
                       "active": k.systemctl("is-active", "--quiet", "keryx-miner")},
-            "stats": miner_stats(), "gpus": cards, "gpu_error": gerr, "uptime": _uptime(),
+            "stats": k.miner_stats(), "gpus": cards, "gpu_error": gerr, "uptime": _uptime(),
             "oc": {"confirmed": d["confirmed"], "trial": d["trial"]}, "time": now(),
             "watchdog": {"config": wd_config()[0], "events": (wd_config()[1].get("events") or [])[-10:]},
             "last_revert": next(({"t": e["t"], "detail": e["detail"]} for e in reversed(read_log(30)) if e["op"] == "oc_revert"), None)}
@@ -775,25 +892,30 @@ def verify_ed25519(pub_raw, msg, sig):
 
 
 def handle_pair(req, fp):
+    ans, wait = _pair(req, fp)
+    time.sleep(wait)                               # slows down guessing, without holding up the commands of paired PCs
+    return ans
+
+
+def _pair(req, fp):
+    """(answer, seconds to wait before it is sent)"""
     global _pair_fails
     with LOCK:
         if _pair_fails >= MAX_PAIR_FAILS:
             new_code()
             _pair_fails = 0
-            time.sleep(2)
-            return {"ok": False, "error": "too many wrong codes: a new pairing code is on the rig's screen"}
+            return {"ok": False, "error": "too many wrong codes: a new pairing code is on the rig's screen"}, 2
         pub = str(req.get("pub", ""))
         name = "".join(ch for ch in str(req.get("name", "PC"))[:40] if ch.isprintable()).strip() or "PC"
         try:
             unb64(pub, 32)
         except Exception:
-            return {"ok": False, "error": "bad key"}
+            return {"ok": False, "error": "bad key"}, 0
         code = pair_code()
         if not hmac.compare_digest(pair_mac(code, "pc", fp, pub), str(req.get("mac", ""))):
             _pair_fails += 1
-            time.sleep(1)
             log_event(name, "pair", {}, False, "wrong pairing code or certificate")
-            return {"ok": False, "error": "wrong pairing code (or someone is between you and the rig)"}
+            return {"ok": False, "error": "wrong pairing code (or someone is between you and the rig)"}, 1
         d = controllers()
         d["keys"][pub] = {"name": name, "paired": round(now()), "counter": 0}
         save_controllers(d)
@@ -801,7 +923,7 @@ def handle_pair(req, fp):
         _pair_fails = 0
         log_event(name, "pair", {}, True, "paired")
         return {"ok": True, "rig": k.rig().get("worker") or socket.gethostname(), "fp": fp,
-                "mac": pair_mac(code, "rig", fp, pub)}
+                "mac": pair_mac(code, "rig", fp, pub)}, 0
 
 
 def handle(req, fp):
@@ -818,7 +940,7 @@ def handle(req, fp):
     args = req.get("args") or {}
     pub = str(req.get("key", ""))
     try:
-        counter = int(req.get("n"))
+        counter = int(req["n"])
         sig = unb64(req.get("sig", ""), 64)
         pub_raw = unb64(pub, 32)
     except Exception:
@@ -897,9 +1019,11 @@ def server_context():
     return ctx
 
 
-def read_line(conn):
+def read_line(conn, seconds=None):
+    end = time.monotonic() + (REQUEST_S if seconds is None else seconds)     # for the whole line, not for each piece of it
     buf = b""
     while b"\n" not in buf:
+        conn.settimeout(max(0.01, end - time.monotonic()))
         chunk = conn.recv(8192)
         if not chunk:
             break
@@ -911,8 +1035,8 @@ def read_line(conn):
 
 def serve_conn(conn, fp):
     try:
-        conn.settimeout(20)
         raw = read_line(conn)
+        conn.settimeout(REQUEST_S)
         try:
             req = json.loads(raw.decode())
         except ValueError:
@@ -936,20 +1060,30 @@ def serve(host="0.0.0.0", port=PORT, ready=None):
     k.log(f"keryx-control listening on {host}:{sock.getsockname()[1]} (TLS 1.3), fingerprint {fp[:16]}…")
     if ready is not None:
         ready.append(sock.getsockname()[1])
+    slots = k.Slots(MAX_CONN, MAX_CONN_IP)
+
+    def one(raw, ip):
+        try:
+            raw.settimeout(HANDSHAKE_S)
+            serve_conn(ctx.wrap_socket(raw, server_side=True), fp)
+        except (ssl.SSLError, OSError):
+            raw.close()
+        finally:
+            slots.give_back(ip)
     while True:
         try:
-            raw, _ = sock.accept()
+            raw, addr = sock.accept()
         except OSError:
+            time.sleep(0.1)
             continue
-
-        def one(raw=raw):
-            try:
-                conn = ctx.wrap_socket(raw, server_side=True)
-            except (ssl.SSLError, OSError):
-                raw.close()
-                return
-            serve_conn(conn, fp)
-        threading.Thread(target=one, daemon=True).start()
+        if not slots.take(addr[0]):
+            raw.close()
+            continue
+        try:
+            threading.Thread(target=one, args=(raw, addr[0]), daemon=True).start()
+        except RuntimeError:                       # no more threads
+            slots.give_back(addr[0])
+            raw.close()
 
 
 def main(argv):

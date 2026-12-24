@@ -1,0 +1,31 @@
+# Only the settings of the code checks, ruff and mypy (see .github/workflows/tests.yml). Nothing is built or installed from here.
+# The tools in bin/ have no .py at the end, so a new one has to be added to both lists. tests/test_image.py checks that.
+[tool.ruff]
+target-version = "py310"        # Ubuntu 22.04
+extend-include = ["bin/keryx-console", "bin/keryx-control", "bin/keryx-miner-run", "bin/keryx-setup", "bin/keryx-update", "bin/keryx-web"]
+
+[tool.ruff.lint]
+# mistakes, not matters of taste: undefined or unused names (F), broken syntax (E9), wrong comparisons and the like (E7), likely
+# bugs (B), wrong escapes (W6), errors that pylint knows (PLE)
+select = ["F", "E7", "E9", "B", "W6", "PLE"]
+ignore = [
+    "E731",                     # a name for a lambda: a matter of taste
+    "B905",                     # zip() without strict=: a line that nvidia-smi cuts short is no reason to stop
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B023"]            # functions made in a loop: always used in the same round there
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "bin"
+scripts_are_modules = true
+check_untyped_defs = true       # the functions have no annotations, look into them all the same
+warn_unused_ignores = true
+warn_redundant_casts = true
+files = ["bin/keryxos.py", "bin/keryx-console", "bin/keryx-control", "bin/keryx-miner-run", "bin/keryx-setup", "bin/keryx-update",
+         "bin/keryx-web", "image/fetch-sentinel.py", "tools/sign-release.py"]
+
+[[tool.mypy.overrides]]
+module = "cryptography.*"       # only needed for signing a release, not for the checks
+ignore_missing_imports = true

@@ -6,23 +6,33 @@
   keryx-update auto             check, and install if auto_update is on in /etc/keryx/rig.json (run by the timer)
   keryx-update rollback         go back to the previously installed miner
   keryx-update sentinel         install or update Node Sentinel
+  keryx-update node             update the Keryx node (keryxd) that runs on this PC as a service, for solo mining
   keryx-update os               update the OS tools from the latest keryx-mining-os release (signature required)
+  keryx-update verify           one look at a miner that is on trial (keryx-control runs this once a minute)
   keryx-update migrate          bring the rig's users and folders up to the current layout
   keryx-update status           show what is installed
 """
+import fcntl
+import json
 import os
+import pwd
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import keryxos as k  # noqa: E402
 
-KEEP_VERSIONS = 3
-_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # the miner API is local: never via a proxy
+# A new miner is on trial until it has really mined. One check a minute, see verify().
+TRIAL_GOOD = 10                # checks with a hashrate until it is accepted
+TRIAL_CRASHES = 3              # crashes after which the rig goes back to the previous miner
+TRIAL_STALL = 45               # checks without a hashrate and without a download, if the old miner did hash
+RETRY_AFTER = 24 * 3600        # a version that failed is tried again after a day: it may be needed for a network
+RETRY_MAX = 3                  # upgrade. After this many failures the rig waits for a newer one.
 ROCK = """\033[92m
           ,
          /|      KERYX MINING OS
@@ -78,19 +88,20 @@ def _healthy(prof):
             return False, "miner stopped right after the update"
         if not api_ok:
             try:
-                _LOCAL.open(m["api"], timeout=3).read()
+                k.LOCAL_HTTP.open(m["api"], timeout=3).read()
                 api_ok = True
             except Exception:
                 pass
         time.sleep(3)
-    return (True, "") if api_ok else (False, "miner API did not answer")
+    # still waiting for the node, or downloading the AI model: that takes longer than we wait here
+    return (True, "") if api_ok or k.preparing() else (False, "miner API did not answer")
 
 
 def install(version=None):
     prof = k.profile()
     kind, m = k.miner_profile(prof)
     if version:
-        rel = __import__("json").loads(k.fetch(f"{k.API}/repos/{m['repo']}/releases/tags/v{version}").decode())
+        rel = json.loads(k.fetch(f"{k.API}/repos/{m['repo']}/releases/tags/v{version}").decode())
     else:
         rel, _ = check(prof, quiet=True)
     ver = k.version_of(rel["tag_name"])
@@ -99,13 +110,26 @@ def install(version=None):
         k.log(f"miner {ver} is already installed")
         return 0
     gp = k.gpus()
-    if gp and min(d for _, _, d in gp) < int(m.get("min_driver", 0)):
-        k.log(f"warning: NVIDIA driver {min(d for _, _, d in gp)} is older than {m['min_driver']} (needed for RTX 50)")
+    refused = k.driver_problem(kind, ver, prof)
+    if refused and same_kind and installed() and not k.driver_problem(kind, installed(), prof):
+        k.log(f"keeping miner {installed()}, because {ver} would not start: {refused}")
+        k.update_json(k.UPDATE_FILE, last_error=f"Miner {ver} is not installed. {refused}")
+        return 1
+    if gp and not refused and min(d for _, _, d in gp) < int(m.get("min_driver", 0)):
+        k.log(f"warning: NVIDIA driver {min(d for _, _, d in gp)} is older than {m['min_driver']}, which this miner recommends")
     line = k.miner_line(prof, k.rig())
     fill = {"line": line, "version": ver, "tag": rel["tag_name"]}
     asset = m["asset"].format(**fill)
     k.log(f"installing {m.get('name', kind)} {ver}" + (f" ({line} line)" if "legacy_below_compute" in m else ""))
     os.makedirs(os.path.join(k.MINER_DIR, "versions"), exist_ok=True)
+    dest = os.path.join(k.MINER_DIR, "versions", f"{kind}-{ver}")
+    try:
+        _leftovers()
+        _make_space(rel, asset, kind, line, dest)
+    except Exception as e:
+        k.update_json(k.UPDATE_FILE, last_error=f"Miner {ver} is not installed: {e}")
+        k.log(f"update aborted, nothing changed: {e}")
+        return 1
     work = tempfile.mkdtemp(prefix="keryx-dl-", dir=k.MINER_DIR)
     try:
         tar = k.download_verified(rel, asset, (m.get("checksums_asset") or "").format(**fill), work)
@@ -113,7 +137,6 @@ def install(version=None):
         os.makedirs(unpack)
         k.safe_extract(tar, unpack)
         folder = _find_start(unpack, m["start"], m.get("folder", "").format(**fill))
-        dest = os.path.join(k.MINER_DIR, "versions", f"{kind}-{ver}")
         if os.path.exists(dest):
             shutil.rmtree(dest)
         shutil.move(folder, dest)
@@ -122,7 +145,7 @@ def install(version=None):
             if os.path.exists(p):
                 os.chmod(p, 0o755)
     except Exception as e:
-        k.save_json(k.UPDATE_FILE, {**k.load_json(k.UPDATE_FILE), "last_error": str(e)})
+        k.update_json(k.UPDATE_FILE, last_error=str(e))
         k.log(f"update aborted, nothing changed: {e}")
         return 1
     finally:
@@ -130,27 +153,135 @@ def install(version=None):
 
     st = k.state()
     prev_ver, prev_path = st.get("miner_version"), st.get("miner_path")
+    prev_kind = st.get("miner_kind", "suprnova" if prev_ver else None)
+    if (st.get("trial") or prev_path == dest) and os.path.isdir(st.get("previous_path") or "") and st["previous_path"] != dest:
+        # the current miner has not proven itself yet (or is this very one): keep the last good one to go back to
+        prev_ver, prev_path, prev_kind = st.get("previous_version"), st["previous_path"], st.get("previous_kind")
+    if prev_path == dest:                          # the same version once more: nothing to go back to
+        prev_ver = prev_path = prev_kind = None
+    trial = {"version": ver, "crashes": 0, "restarts": 0, "good": 0, "stall": 0, "size": 0,
+             "hashed_before": bool(k.hashrate_of(k.miner_stats()))}
     _switch(dest)
     k.save_json(k.STATE_FILE, {**st, "miner_kind": kind, "miner_version": ver, "miner_path": dest, "miner_line": line,
-                               "previous_version": prev_ver, "previous_path": prev_path,
-                               "previous_kind": st.get("miner_kind", "suprnova" if prev_ver else None)})
+                               "previous_version": prev_ver, "previous_path": prev_path, "previous_kind": prev_kind,
+                               "trial": trial if k.rig().get("wallet") else None})
     if not k.rig().get("wallet"):
         k.log("installed; miner not started yet because no wallet is set (run keryx-setup)")
         return 0
-    k.systemctl("restart", "keryx-miner")
+    problem = k.start_problem()
+    if problem:                                    # no miner could start like this, so this says nothing about the new one
+        k.log(f"installed, but the miner cannot start: {problem}")
+        k.update_json(k.UPDATE_FILE, installed=ver, available=False, last_error="")
+        return 0
+    _restart_miner()
     ok, why = _healthy(prof)
     if ok:
-        k.log(f"miner {ver} is running")
+        k.log(f"miner {ver} is running, on trial until it has mined for {TRIAL_GOOD} minutes")
         _tell_sentinel(ver)
-        k.save_json(k.UPDATE_FILE, {**k.load_json(k.UPDATE_FILE), "installed": ver, "available": False, "last_error": ""})
+        k.update_json(k.UPDATE_FILE, installed=ver, available=False, last_error="")
         _cleanup(dest, prev_path)
         return 0
     k.log(f"miner {ver} did not start properly ({why})")
-    if prev_path and os.path.isdir(prev_path):
-        rollback(reason=f"{ver}: {why}")
-    else:
-        k.save_json(k.UPDATE_FILE, {**k.load_json(k.UPDATE_FILE), "last_error": f"{ver}: {why}"})
+    _give_up(why)
     return 2
+
+
+def _restart_miner():
+    k.systemctl("reset-failed", "keryx-miner")     # after many crashes systemd would otherwise refuse to start it
+    k.systemctl("restart", "keryx-miner")
+
+
+def _give_up(why):
+    """The miner on trial does not work: back to the previous one, or just report it if there is none."""
+    st = k.state()
+    ver = st.get("miner_version")
+    if os.path.isdir(st.get("previous_path") or ""):
+        rollback(reason=f"{ver}: {why}", retry=True)
+    else:
+        k.save_json(k.STATE_FILE, {**st, "trial": None})
+        k.update_json(k.UPDATE_FILE, last_error=f"{ver}: {why}")
+        k.log(f"miner {ver}: {why}. There is no earlier miner to go back to.")
+
+
+def _service():
+    """(state, automatic restarts) of the miner service."""
+    out = subprocess.run(["systemctl", "show", "-p", "ActiveState,NRestarts", "keryx-miner"], capture_output=True, text=True).stdout
+    d = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return d.get("ActiveState", ""), int(d.get("NRestarts") or 0)
+
+
+def _models_size():
+    return sum(os.path.getsize(os.path.join(p, f)) for p, _, files in os.walk(k.MODELS) for f in files
+               if os.path.isfile(os.path.join(p, f)))
+
+
+def _outside_cause():
+    """Why the miner cannot work although it may be fine itself, else "". The previous miner would not help then."""
+    if not k.gpus():
+        return "the NVIDIA driver does not answer"
+    if k.models_disk_problem():
+        return "the disk for the AI models is not there"
+    if time.time() > k.FIRST_CONTACT_TIME and k.node_problem():
+        return "the Keryx node is too old for the network"
+    rig, m = k.rig(), k.miner_profile()[1]
+    server = rig.get("server") or m.get("pool_default" if rig.get("mode") == "pool" else "solo_default", "")
+    return "" if k.tcp_ping(server) is not None else f"{server} does not answer"
+
+
+def verify():
+    """One look at a miner that is on trial. The start check in install() only sees that it runs: it then downloads
+    its AI model, often for hours, and may still crash after that. So it is watched until it has really mined."""
+    st = k.state()
+    t = st.get("trial")
+    if not t:
+        return 0
+    if t.get("version") != st.get("miner_version"):
+        k.save_json(k.STATE_FILE, {**st, "trial": None})
+        return 0
+    status, restarts = _service()
+    crashes = restarts - t["restarts"] if restarts >= t["restarts"] else restarts     # systemd starts again at 0 sometimes
+    t["restarts"] = restarts
+    why = ""
+    if crashes:
+        cause = _outside_cause()
+        if cause:
+            k.log(f"miner {t['version']} stopped, but {cause}: not counted")
+            t["outside"] = True
+        else:
+            t.update(crashes=t["crashes"] + crashes, good=0)
+            if t["crashes"] >= TRIAL_CRASHES:
+                why = f"crashed {t['crashes']} times before it had mined for {TRIAL_GOOD} minutes"
+    elif status == "failed":
+        # not started again by systemd. After an outside cause that is gone now the miner gets another start. Otherwise it was stopped
+        # by hand (that also counts as failed if the miner ends with an error code): real crashes were counted above.
+        if t.get("outside") and not _outside_cause():
+            k.log("trying the miner again")
+            _restart_miner()
+            t.update(outside=False, restarts=0)
+    elif status == "active":                       # "inactive": stopped by hand, so there is nothing to judge
+        stats = k.miner_stats()
+        hashrate, size = k.hashrate_of(stats), _models_size()
+        if k.preparing():                          # the miner itself does not run yet
+            t["stall"] = 0
+        elif hashrate or (stats and hashrate is None):        # None: a miner that does not tell its hashrate
+            t.update(good=t["good"] + 1, stall=0, outside=False)
+        else:
+            t["stall"] = t["stall"] + 1 if size == t["size"] else 0                  # growing: still downloading
+        t["size"] = size
+        if t["good"] >= TRIAL_GOOD:
+            k.log(f"miner {t['version']} works, trial passed")
+            k.save_json(k.STATE_FILE, {**st, "trial": None, "skipped_version": None, "skipped_until": 0, "skipped_fails": 0})
+            return 0
+        if t["stall"] >= TRIAL_STALL:
+            t["stall"] = 0
+            if t["hashed_before"] and not _outside_cause():
+                why = f"no hashrate for {TRIAL_STALL} minutes"
+    k.save_json(k.STATE_FILE, {**st, "trial": t})
+    if why:
+        k.log(f"miner {t['version']}: {why}")
+        _give_up(why)
+        return 2
+    return 0
 
 
 def _find_start(unpack, start, folder=""):
@@ -168,60 +299,297 @@ def _tell_sentinel(ver):
     st = k.load_json(path)
     if st:
         st["miner_version"] = ver
-        k.save_json(path, st)
-        if not k.ROOT:
-            subprocess.run(["chown", f"{k.SENTINEL_USER}:keryx", path], check=False)
+        k.save_json(path, st, owner=(k.SENTINEL_USER, "keryx"))
 
 
-def rollback(reason="manual"):
+def rollback(reason="manual", retry=False):
+    """Back to the previous miner. The version that is left is not installed again by itself, or with `retry` only
+    after a day, at most RETRY_MAX times."""
     st = k.state()
     prev_ver, prev_path = st.get("previous_version"), st.get("previous_path")
     if not prev_path or not os.path.isdir(prev_path):
         k.log("no previous miner version to go back to")
         return 1
+    fails = (st.get("skipped_fails") or 0) + 1 if st.get("skipped_version") == st.get("miner_version") else 1
+    rig, kind = k.rig(), st.get("previous_kind") or st.get("miner_kind")
+    if rig.get("wallet") and rig.get("miner") and rig["miner"] != kind:
+        k.log(f"switching the rig back to the {kind} miner")         # else the miner that is installed would not start
+        k.write_rig({**rig, "miner": kind})
     _switch(prev_path)
-    k.save_json(k.STATE_FILE, {**st, "miner_kind": st.get("previous_kind") or st.get("miner_kind"),
+    k.save_json(k.STATE_FILE, {**st, "miner_kind": kind, "trial": None, "skipped_fails": fails,
+                               "skipped_until": int(time.time()) + RETRY_AFTER if retry and fails < RETRY_MAX else 0,
                                "previous_kind": st.get("miner_kind"),
                                "miner_version": prev_ver, "miner_path": prev_path,
                                "previous_version": st.get("miner_version"), "previous_path": st.get("miner_path"),
                                "skipped_version": st.get("miner_version")})
-    k.save_json(k.UPDATE_FILE, {**k.load_json(k.UPDATE_FILE), "installed": prev_ver,
-                                "last_error": f"rolled back to {prev_ver} ({reason})"})
-    k.systemctl("restart", "keryx-miner")
+    k.update_json(k.UPDATE_FILE, installed=prev_ver, last_error=f"rolled back to {prev_ver} ({reason})")
+    _restart_miner()
     _tell_sentinel(prev_ver)
     k.log(f"rolled back to miner {prev_ver}")
     return 0
 
 
 def _cleanup(current, previous):
+    """Only the running miner and the one to go back to are kept: each takes 1.4 to 4 GB of the stick."""
     vdir = os.path.join(k.MINER_DIR, "versions")
-    keep = {os.path.realpath(p) for p in (current, previous) if p}
-    olds = sorted((os.path.join(vdir, d) for d in os.listdir(vdir)), key=os.path.getmtime, reverse=True)
-    for p in olds[KEEP_VERSIONS:]:
+    keep = {os.path.realpath(p) for p in (current, previous, os.path.join(k.MINER_DIR, "current")) if p}
+    for p in [os.path.join(vdir, d) for d in os.listdir(vdir)]:
         if os.path.realpath(p) not in keep:
             shutil.rmtree(p, ignore_errors=True)
 
 
+def _leftovers():
+    """Work folders of an update that was cut off (power cut): nobody else removes them. Only called with the lock held."""
+    for folder, prefix in ((k.MINER_DIR, "keryx-dl-"), (k.SENTINEL_DIR, "sentinel-"), (k.OPT, "keryx-os-"), (k.OPT, "keryx-node-dl-")):
+        for e in list(os.scandir(folder)) if os.path.isdir(folder) else []:
+            if e.name.startswith(prefix) and e.is_dir(follow_symlinks=False):
+                k.log(f"removing {e.name}, left over from an update that was cut off")
+                shutil.rmtree(e.path, ignore_errors=True)
+
+
+def _make_space(rel, asset, kind, line, dest):
+    """Space for the download and the unpacked miner, before anything is downloaded: else a full stick would load
+    more than 1 GB again every 6 hours, for nothing."""
+    st = k.state()
+    cur, prev = st.get("miner_path") or "", st.get("previous_path") or ""
+    _cleanup(cur, prev)
+    packed = next((a.get("size") or 0 for a in rel.get("assets", []) if a.get("name") == asset), 0) / 1e9
+    same = st.get("miner_kind") == kind and st.get("miner_line", line) == line and os.path.isdir(cur)
+    need = packed + (max(k.folder_gb(cur) * 1.1, packed) if same else packed * 2.5) + 0.1
+    free = shutil.disk_usage(k.MINER_DIR).free / 1e9
+    # the running miner has proven itself and becomes the one to go back to, so the one before it can go
+    if free < need and not st.get("trial") and os.path.isdir(prev) and os.path.isdir(cur) and dest not in (cur, prev):
+        k.log(f"removing the older miner {st.get('previous_version')} to make space")
+        shutil.rmtree(prev)
+        k.save_json(k.STATE_FILE, {**st, "previous_version": None, "previous_path": None, "previous_kind": None})
+        free = shutil.disk_usage(k.MINER_DIR).free / 1e9
+    if free < need:
+        raise RuntimeError(f"not enough space, about {need:.1f} GB needed and {free:.1f} GB free. Use a bigger stick, or a "
+                           "separate disk for the AI models")
+
+
 def auto():
+    """Miner, Sentinel and OS tools. One that fails never keeps the others from being updated: the fix for it may
+    come with the OS tools."""
     if not k.ROOT and (subprocess.run(["id", k.SENTINEL_USER], capture_output=True).returncode != 0
                        or not os.path.isfile(k.SIGNING_KEY)):
         migrate()
-    prof = k.profile()
     try:
-        rel, info = check(prof)
+        _leftovers()
+        _first_contact()
     except Exception as e:
-        k.log(f"update check failed: {e}")
-        return 1
+        k.log(f"check of the network upgrade failed: {e}")
     rc = 0
-    if info["available"] and installed() and k.rig().get("auto_update"):
-        if k.version_of(rel["tag_name"]) == k.state().get("skipped_version"):
-            k.log("latest version was rolled back before, waiting for a newer one")
-        else:
-            rc = install()
-    if k.rig().get("auto_update"):
-        sentinel()
-        os_tools()
+    # the node first: a new miner may already need the new one
+    for step in [_auto_node, _auto_miner] + ([sentinel, _auto_os] if k.rig().get("auto_update") else []):
+        try:
+            res = step()
+            rc = rc or (res if step is _auto_miner else 0)
+        except Exception as e:
+            k.log(f"update check failed ({step.__name__.strip('_')}): {e}")
+            rc = rc or 1
     return rc
+
+
+# --------------------------------------------------------------------------- the node (keryxd), for solo mining
+NODE_CHECK = 60                # seconds the new node has to keep running after the restart
+
+
+def _main_pid(unit):
+    out = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True).stdout.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def _find_node():
+    """({"path", "unit", "uid", "gid"}, "") of the keryxd that runs on this PC, (None, why it cannot be updated by itself),
+    or (None, "") if none runs. Only one that is a systemd service of its own is touched: any other could not be started
+    again the way its owner started it."""
+    found = []
+    proc = k.ROOT + "/proc"
+    for pid in [d for d in os.listdir(proc) if d.isdigit()] if os.path.isdir(proc) else []:
+        try:
+            path = os.readlink(f"{proc}/{pid}/exe")
+            if os.path.basename(path).split(" ")[0] != "keryxd":
+                continue
+            with open(f"{proc}/{pid}/cgroup", encoding="utf-8") as f:
+                m = re.search(r"^0::/system\.slice/(?:[^/\n]+\.slice/)*([^/\n]+\.service)$", f.read(), re.M)
+            st = os.stat(f"{proc}/{pid}")
+            try:                                   # not in a container, and not replaced since it was started
+                same = os.path.samefile(f"{proc}/{pid}/exe", path)
+            except OSError:
+                same = False
+            found.append({"path": path, "unit": m[1] if m else "", "pid": int(pid), "same": same, "uid": st.st_uid, "gid": st.st_gid})
+        except OSError:                            # it has just ended, or is a kernel thread
+            continue
+    if not found:
+        return None, ""
+    if len(found) > 1:
+        return None, "several nodes run on this PC"
+    n = found[0]
+    if not n["unit"] or _main_pid(n["unit"]) != n["pid"]:
+        return None, "it does not run as a systemd service of its own"
+    if not n["same"]:
+        return None, "its program file was replaced or is in a container"
+    return n, ""
+
+
+def _node_version(path, node):
+    """What this keryxd says about itself, asked as the user the node runs as."""
+    who = {} if k.ROOT or os.geteuid() != 0 else {"user": node["uid"], "group": node["gid"], "extra_groups": []}
+    p = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30, cwd="/", env={"PATH": "/usr/bin:/bin"},
+                       stdin=subprocess.DEVNULL, **who)
+    # it prints "keryxd 1.7.0" and ends with code 1 even so
+    m = re.search(r"^keryxd v?(\d+(?:\.\d+)+)", p.stdout, re.M)
+    if p.returncode not in (0, 1) or not m:
+        raise RuntimeError(f"{os.path.basename(path)} does not run on this PC: {(p.stderr or p.stdout).strip()[:200] or p.returncode}")
+    return m[1]
+
+
+def _node_keeps_running(unit):
+    pid, end = 0, time.monotonic() + NODE_CHECK
+    time.sleep(5)
+    while time.monotonic() < end:
+        now_pid = _main_pid(unit)
+        if not now_pid or (pid and now_pid != pid):
+            return False
+        pid = now_pid
+        time.sleep(5)
+    return True
+
+
+def _node_error(text):
+    up = k.load_json(k.UPDATE_FILE)
+    if text or str(up.get("last_error") or "").startswith("Node "):
+        k.save_json(k.UPDATE_FILE, {**up, "last_error": text})
+
+
+def _latest_node():
+    rel = k.latest_release((k.profile().get("node") or {}).get("repo", "Keryx-Labs/keryx-node"))
+    ver = k.version_of(rel["tag_name"])
+    if k.state().get("node_latest") != ver:
+        k.update_json(k.STATE_FILE, node_latest=ver)
+    return rel, ver
+
+
+def node(quiet=False):
+    """Update the node that runs on this PC. There is no way back: a new release may convert the database of the node when it
+    starts (1.7.0 does), and an older node then refuses to start or, with --yes, deletes all of it. So the new program is
+    tried before it takes the place of the old one, and the old one is never started again by this tool."""
+    found, why = _find_node()
+    if not found:
+        k.log(f"the node on this PC is not updated: {why}" if why else "no Keryx node runs on this PC")
+        return 1 if why and not quiet else 0
+    rel, ver = _latest_node()
+    try:
+        have = _node_version(found["path"], found)
+        if k.vtuple(ver) <= k.vtuple(have):
+            k.log(f"node {have} is up to date")
+            _node_error("")
+            return 0
+        k.log(f"updating the node {have} to {ver} ({found['path']}, {found['unit']})")
+        for folder in (k.OPT, os.path.dirname(found["path"])):
+            if shutil.disk_usage(folder).free < 300e6:
+                raise RuntimeError(f"not enough space in {folder}")
+        work = tempfile.mkdtemp(prefix="keryx-node-dl-", dir=k.OPT)
+        try:
+            os.chmod(work, 0o755)                  # the user of the node has to reach the new program
+            asset = (k.profile().get("node") or {}).get("asset", "keryx-node-{tag}-linux-amd64.zip").format(tag=rel["tag_name"])
+            pack = k.download_verified(rel, asset, "", work)
+            os.makedirs(work + "/x")
+            k.safe_extract(pack, work + "/x")
+            new = os.path.join(_find_start(work + "/x", "keryxd"), "keryxd")
+            os.chmod(new, 0o755)
+            says = _node_version(new, found)
+            if k.vtuple(says)[:3] != k.vtuple(ver)[:3]:
+                raise RuntimeError(f"the program says version {says}")
+            _put_program(new, found["path"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    except Exception as e:
+        k.log(f"node update aborted, nothing changed: {e}")
+        _node_error(f"Node {ver} is not installed: {e}")
+        return 1
+    if not k.systemctl("restart", found["unit"]) or not _node_keeps_running(found["unit"]):
+        k.log(f"node {ver} is installed but does not keep running")
+        _node_error(f"Node {ver} is installed but does not keep running, see: journalctl -u {found['unit']}. Do not go back to an "
+                    "older version: it cannot read the new database, and with --yes it deletes it.")
+        return 2
+    k.log(f"node {ver} is running")
+    _node_error("")
+    return 0
+
+
+def _put_program(new, path):
+    """In one step, with the owner and mode of the old file. The folder may belong to another user: no link is followed."""
+    old = os.lstat(path)
+    if not stat.S_ISREG(old.st_mode):
+        raise RuntimeError(f"{path} is not a normal file")
+    fd, tmp = tempfile.mkstemp(prefix=".keryxd-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as out, open(new, "rb") as src:
+            shutil.copyfileobj(src, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+            if os.geteuid() == 0:
+                os.fchown(out.fileno(), old.st_uid, old.st_gid)
+            os.fchmod(out.fileno(), old.st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        os.remove(tmp)
+        raise
+
+
+def _auto_node():
+    """Solo mining only. Without automatic updates, or with "node_update": false in rig.json, only a notice is shown."""
+    rig = k.rig()
+    if rig.get("mode") != "solo":
+        return 0
+    _latest_node()                                 # for the notice (see k.node_note)
+    why = ""
+    if k.node_is_here(rig):
+        found, why = _find_node()
+        if found and rig.get("auto_update") and rig.get("node_update") is not False:
+            node(quiet=True)
+    if (k.state().get("node_manual") or "") != why:
+        k.update_json(k.STATE_FILE, node_manual=why)
+    return 0
+
+
+def _first_contact():
+    """Once the upgrade is over, the models from before it are not needed any more, so a bigger tier may fit now. The
+    miner picks its tier when it starts."""
+    rig = k.rig()
+    if k.upgrade_over() or not rig.get("wallet") or not installed():
+        return
+    m = k.miner_profile(rigcfg=rig)[1]
+    before = k.tier_args(rig, m)
+    if k.look_at_network() and k.tier_args(rig, m) != before and k.systemctl("is-active", "keryx-miner"):
+        k.log("First Contact is over: restarting the miner with a bigger AI model tier")
+        _restart_miner()
+
+
+def _auto_os():
+    """A test build ("test-12") has no version number that a release could be newer than: it would replace itself with
+    the last release. By hand (keryx-update os) that is still possible."""
+    ver = k.state().get("os_version")
+    if ver and not k.vtuple(ver):
+        k.log(f"OS tools {ver} are a test build, not updated by themselves")
+        return 0
+    return os_tools()
+
+
+def _auto_miner():
+    rel, info = check()
+    # no miner yet although a wallet is set: the first install broke off, so finish it here
+    if info["available"] and (installed() or k.rig().get("wallet")) and k.rig().get("auto_update"):
+        st = k.state()
+        until = st.get("skipped_until") or 0
+        if k.version_of(rel["tag_name"]) == st.get("skipped_version") and (not until or time.time() < until):
+            k.log("latest version was rolled back before, waiting for " + ("a newer one" if not until else
+                  time.strftime("%Y-%m-%d %H:%M to try it again", time.localtime(until))))
+        else:
+            return install()
+    return 0
 
 
 def _as_dash(cmd):
@@ -286,15 +654,21 @@ def sentinel():
         shutil.rmtree(old, ignore_errors=True)
         if os.path.exists(app):
             os.replace(app, old)
-        shutil.move(top, app)
+        try:
+            shutil.move(top, app)
+        except BaseException:
+            if os.path.exists(old):
+                shutil.rmtree(app, ignore_errors=True)
+                os.replace(old, app)
+            raise
         shutil.rmtree(old, ignore_errors=True)
     except Exception as e:
         k.log(f"Sentinel update refused or failed, keeping the old one: {e}")
-        k.save_json(k.UPDATE_FILE, {**k.load_json(k.UPDATE_FILE), "last_error": f"Sentinel {ver}: {e}"})
+        k.update_json(k.UPDATE_FILE, last_error=f"Sentinel {ver}: {e}")
         return 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    k.save_json(k.STATE_FILE, {**k.state(), "sentinel_version": ver})
+    k.update_json(k.STATE_FILE, sentinel_version=ver)
     k.systemctl("restart", "keryx-sentinel")
     k.log(f"Node Sentinel {ver} installed")
     return 0
@@ -348,11 +722,11 @@ def os_tools():
         _refresh_os_tools(top)
     except Exception as e:
         k.log(f"OS update refused, keeping the old tools: {e}")
-        k.save_json(k.UPDATE_FILE, {**k.load_json(k.UPDATE_FILE), "last_error": f"OS {ver}: {e}"})
+        k.update_json(k.UPDATE_FILE, last_error=f"OS {ver}: {e}")
         return 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    k.save_json(k.STATE_FILE, {**k.state(), "os_version": ver})
+    k.update_json(k.STATE_FILE, os_version=ver)
     if not k.ROOT:
         subprocess.run([os.path.join(k.OPT, "bin", "keryx-update"), "migrate"], check=False)
     k.log(f"OS tools {ver} installed")
@@ -378,9 +752,83 @@ def _refresh_os_tools(src):
                 with open(d, "w") as f:
                     f.write(new)
                 changed_units = True
+    s, d = os.path.join(src, "systemd", "keryx-logrotate"), k.ROOT + "/etc/logrotate.d/keryx"
+    if os.path.isfile(s) and os.path.isdir(os.path.dirname(d)):
+        with open(s, encoding="utf-8") as f:
+            k.write_file(d, f.read())
     if changed_units:
         k.systemctl("daemon-reload")
     k.log("OS tools refreshed")
+
+
+def _own_link(e):
+    """Links of the rig's owner to a bigger disk: earlier versions gave them to the miner or the Sentinel user too, so
+    they look like foreign ones. The one for Sentinel only counts if it leads to a folder where that user may write."""
+    if e.name != "sentinel":
+        return e.name == "models"
+    try:
+        st = os.stat(e.path)
+        return stat.S_ISDIR(st.st_mode) and (bool(st.st_mode & 0o002) or st.st_uid == pwd.getpwnam(k.SENTINEL_USER).pw_uid)
+    except (OSError, KeyError):
+        return False
+
+
+def _drop_links(folder):
+    """Remove links that somebody other than root made here."""
+    for e in list(os.scandir(folder)):
+        if e.is_symlink() and e.stat(follow_symlinks=False).st_uid != 0 and not _own_link(e):
+            k.log(f"removing the link {e.path}")
+            os.remove(e.path)
+
+
+def _secure_folders(run):
+    """The data folder and the logs belong to root. They used to belong to the miner user: a hacked miner could then
+    put a link in the place of its log or a state file, and root would write to where that points."""
+    os.makedirs(k.VAR, exist_ok=True)
+    root = os.geteuid() == 0
+    for d in (k.VAR, k.LOGS):
+        os.makedirs(d, exist_ok=True)              # LOGS: only after foreign links in VAR are gone
+        if root:
+            os.chown(d, 0, 0)
+        os.chmod(d, 0o755)
+        _drop_links(d)
+    for d in (k.MODELS, k.MINER_HOME):
+        if not os.path.lexists(d):
+            os.makedirs(d)
+            run("chown", "keryx:keryx", d)
+    # what the miner kept in its old home stays where it is (it may be running): its new home points there
+    for e in os.scandir(k.VAR):
+        link = os.path.join(k.MINER_HOME, e.name)
+        if e.name.startswith(".") and e.is_dir(follow_symlinks=False) and not os.path.lexists(link):
+            os.symlink(e.path, link)
+
+
+def _repair_image(run):
+    """Sticks made with 0.5.0 or older: their package filter dropped the NVIDIA firmware (needed by the open driver, the only
+    one for RTX 50 cards), and nothing set the clock."""
+    conf = k.ROOT + "/etc/dpkg/dpkg.cfg.d/keryx-firmware"
+    if not os.path.isfile(conf):                   # not our image: a normal Ubuntu has both
+        return
+    with open(conf, encoding="utf-8") as f:
+        text = f.read()
+    if "firmware/nvidia/" not in text:
+        k.write_file(conf, text.rstrip("\n") + "\npath-include=/lib/firmware/nvidia/[0-9]*\n"
+                                              "path-include=/usr/lib/firmware/nvidia/[0-9]*\n")
+    out = subprocess.run(["dpkg-query", "-W", "-f", "${Package} ${db:Status-Status}\n", "nvidia-firmware-*", "systemd-timesyncd"],
+                         capture_output=True, text=True).stdout or ""
+    have = [ln.split()[0] for ln in out.splitlines() if ln.endswith(" installed")]
+    firmware = [p for p in have if p.startswith("nvidia-firmware-")
+                and not os.path.isdir(f"{k.ROOT}/lib/firmware/nvidia/{p.rsplit('-', 1)[1]}")]
+    want = firmware + ([] if "systemd-timesyncd" in have else ["systemd-timesyncd"])
+    if not want:
+        return
+    k.log("installing what this stick lacks: " + " ".join(want))
+    apt = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-qq", "-o", "DPkg::Lock::Timeout=300"]
+    run(*apt, "update")
+    if not run(*apt, "install", "-y", "--no-install-recommends", "--reinstall", *want):
+        k.log("that did not work, it is tried again with the next OS update")
+    elif firmware:
+        k.log("NVIDIA firmware installed. If the cards do not work yet, restart the rig.")
 
 
 def migrate():
@@ -388,6 +836,7 @@ def migrate():
     Safe to run any number of times."""
     def sh(*cmd):
         return subprocess.run(list(cmd), capture_output=True, text=True).returncode == 0
+    _secure_folders(sh)                            # first: the steps below then work in folders nobody else can change
     if not sh("id", k.SENTINEL_USER):
         sh("useradd", "--system", "--home-dir", k.VAR + "/sentinel", "--shell", "/usr/sbin/nologin", "-G", "keryx", k.SENTINEL_USER)
     sh("usermod", "-aG", "video", k.SENTINEL_USER)
@@ -405,8 +854,17 @@ def migrate():
     os.makedirs(k.ESCROW_DIR, exist_ok=True)
     sh("chown", "keryx:keryx", k.ESCROW_DIR)
     os.chmod(k.ESCROW_DIR, 0o700)                # the official miner's escrow key: only the miner user can read it
-    os.makedirs(k.LOGS, exist_ok=True)
-    os.chmod(k.LOGS, 0o755)
+    # escrow files that an earlier version left in the folder of the miner, which is deleted some updates later
+    old = os.path.join(k.MINER_DIR, "current")
+    have_key = os.path.lexists(k.ESCROW_DIR + "/escrow.key")
+    for f in ("escrow.cert",) if have_key else ("escrow_state.journal", "escrow_state.json", "escrow.cert", "escrow.key"):
+        if os.path.isfile(f"{old}/{f}") and not os.path.lexists(f"{k.ESCROW_DIR}/{f}"):
+            with open(f"{old}/{f}", "rb") as src:
+                k.write_file(f"{k.ESCROW_DIR}/{f}", src.read(), 0o600, ("keryx", "keryx"))
+    try:
+        _repair_image(sh)
+    except Exception as e:                         # never keeps the rest of an update from happening
+        k.log(f"repair of the stick failed: {e}")
     sh("systemctl", "daemon-reload")
     if os.path.isfile(k.ROOT + "/etc/systemd/system/keryx-control.service"):
         # farm control (0.3.0): on for every rig; it only accepts PCs paired with the code from the rig's screen
@@ -416,28 +874,63 @@ def migrate():
             os.symlink(k.OPT + "/bin/keryx-control", link)
     if sh("systemctl", "is-active", "--quiet", "keryx-sentinel"):
         sh("systemctl", "restart", "keryx-sentinel")
+    # the other services run the old tools until they are started again. Not in the middle of a setup, and not while an
+    # overclock is on trial: only the running keryx-control undoes it.
+    units = ["keryx-console"] + (["keryx-web"] if k.setup_done() else []) \
+        + ([] if k.load_json(k.VAR + "/control/oc.json").get("trial") else ["keryx-control"])
+    sh("systemctl", "try-restart", *units)
     k.log("rig layout up to date")
     return 0
 
 
 def status():
     st, up = k.state(), k.load_json(k.UPDATE_FILE)
-    print(f"Miner:     {st.get('miner_kind') or '-'} {st.get('miner_version') or '-'}")
+    print(f"Miner:     {st.get('miner_kind') or '-'} {st.get('miner_version') or '-'}" + ("  (new, on trial)" if st.get("trial") else ""))
     print(f"Previous:  {st.get('previous_version') or '-'}")
     print(f"Latest:    {up.get('latest') or '-'}" + ("  (update available)" if up.get("available") and st.get("miner_version") else ""))
     print(f"Sentinel:  {st.get('sentinel_version') or '-'}")
     print(f"OS tools:  {st.get('os_version') or '-'}")
-    print(f"Auto-update: {'on' if k.rig().get('auto_update') else 'off'}")
+    if os.path.exists(k.RIG_FILE) and not os.access(k.RIG_FILE, os.R_OK):
+        print("Auto-update: only shown with sudo")
+    else:
+        print(f"Auto-update: {'on' if k.rig().get('auto_update') else 'off'}")
+    problem = k.start_problem()
+    note = "" if problem else k.rig_note()
+    if problem:
+        print(f"The miner cannot start: {problem}")
+    elif note:
+        print(f"Please note: {note}")
     if up.get("last_error"):
         print(f"Last problem: {up['last_error']}")
     return 0
 
 
+def _lock(wait=True):
+    """Only one install at a time: the setup page, the update timer and a manual command could otherwise overlap.
+    Held until this process ends. Not used for migrate, which the OS update starts while it holds the lock."""
+    os.makedirs(os.path.dirname(k.UPDATE_LOCK), exist_ok=True)
+    f = open(k.UPDATE_LOCK, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not wait:
+            f.close()
+            return None
+        k.log("another update is running, waiting for it to finish")
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
-    if cmd in ("install", "rollback", "auto", "sentinel", "os", "migrate") and os.geteuid() != 0 and not k.ROOT:
+    if cmd in ("install", "rollback", "auto", "sentinel", "node", "os", "migrate", "verify") and os.geteuid() != 0 and not k.ROOT:
         print("please run with sudo")
         return 1
+    if cmd in ("install", "rollback", "auto", "sentinel", "node", "os"):
+        lock = _lock()  # noqa: F841  (released when the process ends)
+    if cmd == "verify":
+        lock = _lock(wait=False)
+        return verify() if lock else 0             # an update is running: look again in a minute
     if cmd == "check":
         check()
         return 0
@@ -449,6 +942,8 @@ def main(argv):
         return auto()
     if cmd == "sentinel":
         return sentinel()
+    if cmd == "node":
+        return node()
     if cmd == "os":
         return os_tools()
     if cmd == "migrate":

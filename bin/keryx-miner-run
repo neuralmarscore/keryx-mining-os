@@ -1,14 +1,76 @@
 #!/usr/bin/env python3
-"""Started by keryx-miner.service: builds the miner command line from /etc/keryx/rig.json and the miner profile."""
+"""Started by keryx-miner.service: builds the miner command line from /etc/keryx/rig.json and the miner profile.
+With --stop (also by the service): ends a miner that does not mine yet."""
 import os
+import signal
 import socket
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import keryxos as k  # noqa: E402
 
 
+def wait_for_models_disk(poll=10):
+    """The disk may be slow to start, or be plugged in later. No restarts meanwhile: they would count as crashes."""
+    told = False
+    while True:
+        problem = k.models_disk_problem()
+        if not problem:
+            return
+        if not told:
+            print(f"keryx-miner-run: waiting. {problem}", file=sys.stderr, flush=True)
+            told = True
+        time.sleep(poll)
+
+
+def wait_for_node(server, poll=15):
+    """Until the node has caught up with the network. One that does not answer is left to the miner, which keeps trying."""
+    told, silent = None, 0
+    while True:
+        sync = k.node_sync(server)
+        if sync and sync[0]:
+            return
+        silent = 0 if sync else silent + 1
+        # a node that is busy catching up may miss a few answers
+        if silent >= (3 if told is None else 20) or (silent and told is None and k.tcp_ping(server) is None):
+            return
+        if sync and (told is None or time.monotonic() - told > 600):
+            told = time.monotonic()
+            print(f"keryx-miner-run: waiting. The Keryx node is still catching up with the network (height {sync[1]}).",
+                  file=sys.stderr, flush=True)
+        time.sleep(poll)
+
+
+def stop(pid):
+    """Before systemd stops the service. The official miner only looks at the signal when it mines: while it downloads or loads
+    a model it would run on until it is killed. A second signal ends it at once. Nothing is lost, it has not mined yet."""
+    if not pid:                                    # it has ended by itself
+        return 0
+    kind, _ = k.miner_profile()
+    stats = k.miner_stats()
+    if kind != "official" or not isinstance(stats, dict) or stats.get("devices") != [] or stats.get("accepted_blocks"):
+        return 0
+    try:
+        for _ in range(2):
+            os.kill(pid, signal.SIGINT)
+            for _ in range(30):
+                time.sleep(0.1)
+                os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    return 0
+
+
 def main():
+    try:
+        return start()
+    except KeyboardInterrupt:                      # systemctl stop, while it waits or downloads
+        return 0
+
+
+def start():
+    wait_for_models_disk()
     prof = k.profile()                             # local file only: the miner must start even without internet
     rig = k.rig()
     kind, m = k.miner_profile(prof, rig)
@@ -16,9 +78,17 @@ def main():
         print("keryx-miner-run: not set up yet, run: sudo keryx-setup", file=sys.stderr)
         return 78                                  # EX_CONFIG: systemd will not hammer restarts (see unit)
     cur = os.path.join(k.MINER_DIR, "current")
-    start = os.path.join(cur, m["start"])
-    if not os.path.isfile(start) or k.state().get("miner_kind", kind) != kind:
+    program = os.path.join(cur, m["start"])
+    if not os.path.isfile(program) or k.state().get("miner_kind", kind) != kind:
         print(f"keryx-miner-run: the {kind} miner is not installed, run: sudo keryx-update install", file=sys.stderr)
+        return 78
+    problem = k.solo_problem(rig)
+    if problem:
+        print(f"keryx-miner-run: {problem} Run: sudo keryx-setup && sudo systemctl restart keryx-miner", file=sys.stderr)
+        return 78
+    problem = k.driver_problem(kind, k.state().get("miner_version") or "", prof)
+    if problem:                                    # the miner would first download its models and then refuse, again and again
+        print(f"keryx-miner-run: {problem}", file=sys.stderr)
         return 78
     pool = rig.get("mode") == "pool"
     server = rig.get("server") or (m["pool_default"] if pool else m["solo_default"])
@@ -28,20 +98,36 @@ def main():
             "state": k.ESCROW_DIR,
             # pool: the worker name goes after the address; solo: rewards go to the plain address
             "address": f"{rig['wallet']}.{worker}" if pool else rig["wallet"]}
-    args = [a.format(**fill) for a in m["args"]]
+    args = [a.format(**fill) for a in m["args"] + k.solo_args(rig, m)]
     if "tier_flags" in m:
-        args += m["tier_flags"].get(tier, [])
+        for _ in range(10):                        # right after booting the driver may need a moment to list the cards
+            if tier != "auto" or k.gpu_vram():
+                break
+            time.sleep(3)
+    if k.waits_for_node(rig):
+        wait_for_node(server)
+    try:
+        k.look_at_network()
+        k.make_room(rig)
+    except Exception as e:                         # never keeps the miner from starting
+        print(f"keryx-miner-run: could not make room for the AI models: {e}", file=sys.stderr, flush=True)
+    try:
+        k.fetch_models(rig)
+    except Exception as e:
+        print(f"keryx-miner-run: {e}. The miner downloads its AI model itself.", file=sys.stderr, flush=True)
+    if "tier_flags" in m:
+        args += k.tier_args(rig, m)
     if rig.get("devices"):
         args += ["--cuda-device", str(rig["devices"])]
     args += [a for a in str(rig.get("extra_args") or "").split() if a]
     os.makedirs(k.MODELS, exist_ok=True)
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = cur + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")  # CUDA libs ship next to the binary
-    env.setdefault("HOME", k.VAR)
-    print(f"[keryx-os] starting {kind} miner {k.state().get('miner_version', '?')}: {os.path.basename(start)} {' '.join(args)}", flush=True)
+    env["HOME"] = k.MINER_HOME if os.path.isdir(k.MINER_HOME) else k.VAR       # the miner keeps its IPFS data there
+    print(f"[keryx-os] starting {kind} miner {k.state().get('miner_version', '?')}: {os.path.basename(program)} {' '.join(args)}", flush=True)
     os.chdir(cur)
-    os.execve(start, [start, *args], env)
+    os.execve(program, [program, *args], env)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(stop(int(os.environ.get("MAINPID") or 0)) if sys.argv[1:] == ["--stop"] else main())

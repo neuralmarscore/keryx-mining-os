@@ -10,7 +10,6 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import keryxos as k  # noqa: E402
 
 G, D, B, R = "\033[92m", "\033[2m", "\033[1m", "\033[0m"
-ADDR_RE = re.compile(r"^keryx:[a-z0-9]{40,90}$")
 
 
 def ask(q, default="", check=None, hint=""):
@@ -22,7 +21,7 @@ def ask(q, default="", check=None, hint=""):
             v = input(f"{G}?{R} {q}{shown}: ").strip()
         except EOFError:
             print("\nno more input, setup cancelled")
-            raise SystemExit(1)
+            raise SystemExit(1) from None
         v = v or default
         if check is None or check(v):
             return v
@@ -56,23 +55,35 @@ def pick_pool(old, m, kind):
                hint="Cryo Pool, KeryxPool and CommunistPool: copy the URL from the pool website.")
 
 
-def port_open(host, port):
+def authorise(wallet, old):
+    """Solo: the owner's wallet has to authorise the escrow key of this rig once. Returns the code, "" for later."""
+    if not k.solo_problem({"mode": "solo", "wallet": wallet}):
+        print(f"  {G}✓{R} this rig is already authorised by this wallet")
+        return ""
+    code = k.escrow_args(old)[0]                  # was given as an extra argument before
+    if code and not k.cert_problem(wallet, code.lower()):
+        return code.lower()
     try:
-        with socket.create_connection((host, port), timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-def lan_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
+        key = k.escrow_pubkey()
+    except (OSError, ValueError) as e:
+        print(f"  ! {e}")
+        return ""
+    print(f"""
+{B}Authorise this rig in your wallet{R} (needed once for solo mining, the miner does not start without it)
+  1. Open your Keryx wallet, card "Authorise a miner", and paste this key of the rig:
+     {G}{key}{R}
+  2. Paste the code that the wallet returns here (128 characters). It is not secret.""")
+    while True:
+        text = ask("Code from the wallet (empty = later)")
+        if not text:
+            print("  ! The miner will not start until you run  sudo keryx-setup  again and enter the code.")
+            return ""
+        code = k.read_cert(text)
+        problem = k.cert_problem(wallet, code) if code else "A code has 128 characters (0-9, a-f)."
+        if not problem:
+            print(f"  {G}✓{R} authorised")
+            return code
+        print(f"  {problem}")
 
 
 def main():
@@ -95,28 +106,39 @@ def main():
 
     # 2 wallet
     print(f"{B}Wallet{R}")
-    wallet = ask("Your Keryx wallet address", old.get("wallet", ""), lambda v: bool(ADDR_RE.match(v)),
-                 "Only the public address (keryx:...). Never enter a seed phrase or private key.")
+    wallet = ask("Your Keryx wallet address", old.get("wallet", ""), lambda v: bool(k.wallet_key(v)),
+                 "Only the public address (keryx:...), best copied from the wallet: a wrong letter is noticed. Never enter a seed phrase or private key.")
     worker = ask("Rig name", old.get("worker") or socket.gethostname(), lambda v: bool(re.match(r"^[A-Za-z0-9_-]{1,32}$", v)))
     if "rock" in worker.lower():
         print(f"  {G}🤘 rock'n'roll rig detected. Let there be hash!{R}")
 
     # 3 mode and node
     print(f"\n{B}Mining mode and node{R}")
-    local_node = port_open("127.0.0.1", 22110)
-    mode = choose("How do you want to mine?", [
-        ("pool", "Pool, no node needed (easiest)"),
-        ("solo-net", "Solo, with a Keryx node somewhere in my home network (e.g. a mini PC)"),
-        ("solo-local", "Solo, with a node on this rig" + (" (found one running)" if local_node else " (must already be installed)")),
-    ], {"pool": 1, "solo": 2}.get(old.get("mode"), 1))
+    local_node = k.port_open("127.0.0.1", 22110)
+    while True:
+        mode = choose("How do you want to mine?", [
+            ("pool", "Pool, no node needed (easiest)"),
+            ("solo-net", "Solo, with a Keryx node somewhere in my home network (e.g. a mini PC)"),
+            ("solo-local", "Solo, with a node on this rig" + (" (found one running)" if local_node else " (must already be installed)")),
+        ], {"pool": 1, "solo": 2}.get(old.get("mode"), 1))
+        if mode == "pool" or k.wallet_key(wallet)[0] == 0:
+            break
+        print("  Solo mining does not work with this kind of address (ECDSA or multisig). Use a pool, or start again with a normal one.")
     miners = prof.get("miners", {})
     names = list(miners)
-    default = old.get("miner") or prof.get("default_miner")
+    best = k.best_miner(prof)
+    default = old.get("miner") or best
+    if default != best and k.driver_problem(default, prof=prof):
+        default = best
     print(f"\n{B}Miner{R}")
-    kind = choose("Which miner?", [(v, miners[v].get("name", v) + (" (recommended)" if v == prof.get("default_miner") else ""))
+    kind = choose("Which miner?", [(v, miners[v].get("name", v) + (" (recommended)" if v == best else ""))
                                    for v in names], (names.index(default) + 1) if default in names else 1)
     m = miners.get(kind, {})
+    problem = k.driver_problem(kind, prof=prof)
+    if problem:
+        print(f"  ! {problem}")
     cfg = {"wallet": wallet, "worker": worker, "miner": kind}
+    cert, extra = "", old.get("extra_args", "")
     if mode == "pool":
         cfg.update(mode="pool", server=pick_pool(old, m, kind), node_ws="")
     else:
@@ -126,22 +148,36 @@ def main():
             ip = "127.0.0.1"
             if not local_node:
                 print("  No node answers on 127.0.0.1:22110 yet. The miner will keep retrying until it is up.")
-        if port_open(ip, 22110):
+        if k.port_open(ip, 22110):
             print(f"  {G}✓{R} node found at {ip}:22110")
         else:
             print(f"  ! no answer from {ip}:22110 right now (is the node running and reachable?)")
         print(f"  Note: the node must be keryxd v{k.MIN_NODE} or newer (First Contact upgrade), older nodes are disconnected.")
+        print("  " + ("With automatic updates the rig also updates the node, if that runs as a systemd service." if ip == "127.0.0.1" else
+                      "A Linux PC can keep its node up to date by itself: copy this folder to it and run  sudo bash install.sh --node"))
         cfg.update(mode="solo", node_host=ip, server=f"grpc://{ip}:22110", node_ws=f"ws://{ip}:24110")
+        if not k.escrow_args(old)[1]:
+            cert = authorise(wallet, old)
+            extra = re.sub(r"(^|\s)--escrow-cert[=\s]+\S+", "", extra).strip()      # now kept in a file
 
     # 4 tier and extras
     print(f"\n{B}AI model tier{R}")
     cfg["tier"] = choose("Which model size?", k.TIERS, 1)
-    cfg["extra_args"] = ask("Extra miner arguments (optional)", old.get("extra_args", ""))
+    cfg["extra_args"] = ask("Extra miner arguments (optional)", extra)
     cfg["auto_update"] = ask("Install miner updates automatically? (y/n)", "y" if old.get("auto_update", True) else "n",
                              lambda v: v.lower() in ("y", "n", "yes", "no")).lower().startswith("y")
-    if old.get("line"):
-        cfg["line"] = old["line"]
+    for key in ("line", "devices"):                # set by hand in rig.json, not asked here
+        if old.get(key):
+            cfg[key] = old[key]
+            print(f"  kept from {k.RIG_FILE}: {key} = {old[key]}")
+    k.look_at_network()
+    problem = k.space_problem(cfg)
+    if problem:
+        print(f"  ! {problem} Free some space in {k.MODELS}"
+              + (", until then auto uses a smaller model that fits." if cfg["tier"] == "auto" else " or pick a smaller tier."))
 
+    if cert:
+        k.save_cert(cert)
     k.write_rig(cfg)
     print(f"\n{G}✓{R} saved to {k.RIG_FILE}")
     return 0
