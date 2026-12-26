@@ -282,7 +282,7 @@ Forks are welcome (GPL-3.0, see [License](#license)). Rigs only accept updates s
 
 ## Credits
 
-Idea: **rocknrollfella** · built by **RaRan88** with Claude · miners: [keryx-miner](https://github.com/Keryx-Labs/keryx-miner) by Keryx Labs (default) and [keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr) by ocminer / Suprnova (optional). Each miner has its own license; this OS only downloads and starts their official releases.
+Idea: **rocknrollfella** · built by **RaRan88** · miners: [keryx-miner](https://github.com/Keryx-Labs/keryx-miner) by Keryx Labs (default) and [keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr) by ocminer / Suprnova (optional). Each miner has its own license; this OS only downloads and starts their official releases.
 
 Feedback and bugs: [Issues](../../issues) · Discord: `raran88`
 
