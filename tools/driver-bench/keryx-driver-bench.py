@@ -13,7 +13,7 @@ power, clocks, VRAM and load from nvidia-smi (if the driver offers it), every AI
 the miner's log, error lines, crashes. What it never records: your wallet address (masked in the report),
 prompts or answers (the miner does not log them).
 
-Only the Python standard library is used. Linux and Windows. Part of Keryx Mining OS (GPL-3.0), © 2026 RaRan88.
+Only the Python standard library is used. Linux and Windows. Part of Keryx Mining OS (GPL-3.0), © 2026 raran88.
 The AI-request parser is the same one the Keryx Node Sentinel uses.
 """
 import argparse

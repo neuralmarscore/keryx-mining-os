@@ -61,4 +61,4 @@ Each run gets its own folder, `bench-<label>-<time>/`, with these files:
 - Run for at least 30 minutes. AI requests come in at random, so short runs see only a few of them.
 - AI requests depend on the network, so compare the **time per request** more than the count.
 
-Part of Keryx Mining OS (GPL-3.0). Fan-made, not by Keryx Labs. © 2026 RaRan88
+Part of Keryx Mining OS (GPL-3.0). Fan-made, not by Keryx Labs. © 2026 raran88

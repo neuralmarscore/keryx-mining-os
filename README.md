@@ -282,12 +282,12 @@ Forks are welcome (GPL-3.0, see [License](#license)). Rigs only accept updates s
 
 ## Credits
 
-Idea: **rocknrollfella** · built by **RaRan88** · miners: [keryx-miner](https://github.com/Keryx-Labs/keryx-miner) by Keryx Labs (default) and [keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr) by ocminer / Suprnova (optional). Each miner has its own license; this OS only downloads and starts their official releases.
+Idea: **rocknrollfella** · built by **raran88** · miners: [keryx-miner](https://github.com/Keryx-Labs/keryx-miner) by Keryx Labs (default) and [keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr) by ocminer / Suprnova (optional). Each miner has its own license; this OS only downloads and starts their official releases.
 
 Feedback and bugs: [Issues](../../issues) · Discord: `raran88`
 
 ## License
 
-GNU GPL v3 – Copyright (c) 2026 RaRan88. See the `LICENSE` file. You may use, change and share this OS, also commercially, as long as your changed version stays open source under the GPL and keeps this copyright notice.
+GNU GPL v3 – Copyright (c) 2026 raran88. See the `LICENSE` file. You may use, change and share this OS, also commercially, as long as your changed version stays open source under the GPL and keeps this copyright notice.
 
 Node Sentinel, which the image includes, is under the MIT License (see its own repository).
