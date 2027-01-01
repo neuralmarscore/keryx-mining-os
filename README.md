@@ -290,4 +290,4 @@ Feedback and bugs: [Issues](../../issues) · Discord: `raran88`
 
 GNU GPL v3 – Copyright (c) 2026 raran88. See the `LICENSE` file. You may use, change and share this OS, also commercially, as long as your changed version stays open source under the GPL and keeps this copyright notice.
 
-Node Sentinel, which the image includes, is under the MIT License (see its own repository).
+Node Sentinel, which the image includes, is a separate program with its own license: GPL v3 from version 0.37.0 on, the MIT License up to 0.36.1. Its name and logo have [rules of their own](https://github.com/neuralmarscore/keryx-node-sentinel/blob/main/TRADEMARK.md).
